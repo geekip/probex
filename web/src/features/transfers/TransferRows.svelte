@@ -9,6 +9,15 @@
     failed: 'transferFailed',
     completed: 'transferCompleted',
   } as const satisfies Record<Transfer['state'], Message>;
+
+  export const transferTypeLabels = {
+    upload: 'upload',
+    download: 'download',
+  } as const;
+
+  export function transferType(task: Transfer) {
+    return task.source ? 'download' : 'upload';
+  }
 </script>
 
 <script lang="ts">
@@ -46,7 +55,9 @@
   <table class="transfer-table">
     <thead>
       <tr>
-        <th>{t('fileName')}</th><th>{t('node')}</th><th>
+        <th>{t('fileName')}</th><th>{t('node')}</th><th class="transfer-type">
+          {t('fileType')}
+        </th><th>
           {t('transferStatus')}
         </th><th>
           {t('fileSize')}
@@ -70,7 +81,8 @@
                 {item.error}
               </small>{/if}
           </td>
-          <td>{item.nodeName}</td><td>
+          <td class="transfer-node" title={item.nodeName}>{item.nodeName}</td>
+          <td>{t(transferTypeLabels[transferType(item)])}</td><td>
             {t(transferStatusLabels[item.state])}
           </td><td class="transfer-size">
             <span>

@@ -1,15 +1,109 @@
 import { randomBytes } from 'node:crypto';
+import shortcutDefaults from '../assets/shortcut-defaults.json';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
+import { TLSSocket } from 'node:tls';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Plugin } from 'vite';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { fixtures, commandResult, encode, type MockCommand } from './data';
+import { fileSocket } from './file-socket';
+import { mockStreams, type MockStreamSocket } from './streams';
+import { chinese, message } from './language';
 import { terminal } from './terminal';
-import { workspace } from './workspace';
+import { mockBinding, validMockCode } from './security';
+import { workspace, mockError } from './workspace';
+import {
+  globalDefaults,
+  type GlobalSettings,
+  type SettingsPatch,
+} from '../src/app/settings/model';
+
+function mergeSettings(
+  base: GlobalSettings,
+  patch?: SettingsPatch,
+): GlobalSettings {
+  return {
+    browser: {
+      editor: { ...base.browser.editor, ...patch?.browser?.editor },
+      terminal: {
+        ...base.browser.terminal,
+        ...Object.fromEntries(
+          Object.entries(patch?.browser?.terminal ?? {}).filter(([key]) =>
+            Object.hasOwn(globalDefaults.browser.terminal, key),
+          ),
+        ),
+      },
+      files: { ...base.browser.files, ...patch?.browser?.files },
+      transfers: { ...base.browser.transfers, ...patch?.browser?.transfers },
+      shortcuts: Object.fromEntries(
+        Object.entries(
+          patch?.browser?.shortcuts ?? base.browser.shortcuts,
+        ).filter(
+          ([id, value]) =>
+            Object.hasOwn(shortcutDefaults, id) &&
+            value !== shortcutDefaults[id as keyof typeof shortcutDefaults] &&
+            !value.includes(' '),
+        ),
+      ),
+    },
+    agent: { ...base.agent, ...patch?.agent },
+    server: { ...base.server, ...patch?.server },
+  };
+}
+
+function settingsDelta(
+  current: Record<string, unknown>,
+  defaults: Record<string, unknown>,
+) {
+  const changes: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(current)) {
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const nested = settingsDelta(
+        value as Record<string, unknown>,
+        (defaults[name] ?? {}) as Record<string, unknown>,
+      );
+      if (Object.keys(nested).length) changes[name] = nested;
+    } else if (JSON.stringify(value) !== JSON.stringify(defaults[name]))
+      changes[name] = value;
+  }
+  return changes;
+}
 
 export function mockPlugin(): Plugin {
   let data = fixtures();
+  const configPath = process.env.PROBEX_MOCK_CONFIG;
+  const stored: {
+    password?: string;
+    twoFactor?: boolean;
+    settings?: SettingsPatch;
+  } =
+    configPath && existsSync(configPath)
+      ? JSON.parse(readFileSync(configPath, 'utf8').trim() || '{}')
+      : {};
+  let config = {
+    password: stored.password || 'mock',
+    twoFactor: stored.twoFactor ?? false,
+    settings: mergeSettings(globalDefaults, stored.settings),
+  };
+  function saveConfig(next: typeof config) {
+    if (configPath) {
+      const temp = configPath + '.' + randomBytes(8).toString('hex');
+      const overrides = settingsDelta(next.settings, globalDefaults);
+      const stored = {
+        password: next.password,
+        twoFactor: next.twoFactor || undefined,
+        settings: Object.keys(overrides).length ? overrides : undefined,
+      };
+      writeFileSync(temp, JSON.stringify(stored, null, 2) + '\n', {
+        mode: 0o600,
+      });
+      renameSync(temp, configPath);
+    }
+    config = next;
+  }
+  if (configPath && !existsSync(configPath)) saveConfig(config);
   let nextNodeID = data.nodes.length + 1;
   let busy = new Map(
     data.commands
@@ -18,7 +112,21 @@ export function mockPlugin(): Plugin {
   );
   let terminalSlots = new Map<string, number>();
   const files = workspace(() => data.nodes);
-  const sessions = new Set<string>();
+  const sessions = new Map<string, ReturnType<typeof setTimeout>>();
+  const challenges = new Map<string, { expires: number; attempts: number }>();
+  function loginChallenge() {
+    const now = Date.now();
+    for (const [id, challenge] of challenges)
+      if (challenge.expires <= now) challenges.delete(id);
+    const id = randomBytes(24).toString('hex');
+    challenges.set(id, { expires: now + 120_000, attempts: 0 });
+    return id;
+  }
+  const localNameTaken = (name: string, id?: string) =>
+    (id !== '0' && name === 'Probexd-Local') ||
+    data.nodes.some(
+      (n) => n.id !== id && n.name === name && (id === '0' || n.id === '0'),
+    );
   const nameTaken = (name: string, exceptID?: string) =>
     data.nodes.some(
       (n) =>
@@ -28,18 +136,51 @@ export function mockPlugin(): Plugin {
     );
   const timers = new Set<ReturnType<typeof setTimeout>>();
   const sockets = new WebSocketServer({ noServer: true });
-  const owners = new Map<WebSocket, { nodeID: string; session?: string }>();
+  const owners = new Map<
+    WebSocket,
+    { nodeID: string; session?: string; owner?: string }
+  >();
+  const workspaceSockets = new Map<WebSocket, ReturnType<typeof mockStreams>>();
+  function openTerminal(
+    socket: MockStreamSocket,
+    node: (typeof data.nodes)[number],
+    cwd: string,
+  ) {
+    const slots = terminalSlots;
+    slots.set(node.id, (slots.get(node.id) || 0) + 1);
+    terminal(
+      socket,
+      node,
+      () => {
+        const count = (slots.get(node.id) || 1) - 1;
+        if (count) slots.set(node.id, count);
+        else slots.delete(node.id);
+      },
+      cwd,
+    );
+  }
   const sessionOf = (req: IncomingMessage) =>
     req.headers.cookie
       ?.split('; ')
       .find((c) => c.startsWith('probex_mock_session='))
       ?.split('=')[1];
+  function originOf(req: IncomingMessage) {
+    return (
+      (req.socket instanceof TLSSocket && req.socket.encrypted
+        ? 'https://'
+        : 'http://') + req.headers.host
+    );
+  }
+  function revoke(session?: string) {
+    if (!session) return;
+    clearTimeout(sessions.get(session));
+    sessions.delete(session);
+    for (const [socket, page] of owners)
+      if (page.session === session) socket.close(1000, 'session ended');
+  }
   function authenticated(req: IncomingMessage) {
     const cookie = sessionOf(req);
-    return (
-      req.headers.authorization === 'Bearer mock' ||
-      (!!cookie && sessions.has(cookie))
-    );
+    return !!cookie && sessions.has(cookie);
   }
   function reset() {
     for (const timer of timers) clearTimeout(timer);
@@ -69,8 +210,6 @@ export function mockPlugin(): Plugin {
     });
     res.end(JSON.stringify(value));
   };
-  const problem = (res: ServerResponse, status: number, error: string) =>
-    json(res, status, { error });
   return {
     name: 'probex-mock',
     apply: 'serve',
@@ -82,22 +221,418 @@ export function mockPlugin(): Plugin {
       },
     ],
     configureServer(server) {
+      function manage(
+        method: string,
+        nodeID: string,
+        target: string,
+        body: Record<string, unknown>,
+        owner: string,
+      ) {
+        if (method === 'security.get')
+          return {
+            twoFactor: config.twoFactor,
+            protected: true,
+            passwordManaged: true,
+          };
+        if (method === 'security.2fa.setup') return mockBinding;
+        if (
+          method === 'security.password.update' ||
+          method === 'security.2fa.enable' ||
+          method === 'security.2fa.disable'
+        ) {
+          if (body.currentPassword !== config.password)
+            throw mockError(
+              400,
+              'incorrect current password',
+              'invalid_current_password',
+            );
+        }
+        if (method === 'security.password.update') {
+          if (typeof body.newPassword !== 'string' || !body.newPassword.trim())
+            throw mockError(
+              400,
+              'new password required',
+              'new_password_required',
+            );
+          saveConfig({ ...config, password: body.newPassword });
+          challenges.clear();
+          return { ok: true };
+        }
+        if (
+          method === 'security.2fa.enable' ||
+          method === 'security.2fa.disable'
+        ) {
+          if (!validMockCode(body.code))
+            throw mockError(
+              400,
+              'incorrect verification code',
+              'invalid_2fa_code',
+            );
+          saveConfig({
+            ...config,
+            twoFactor: method === 'security.2fa.enable',
+          });
+          challenges.clear();
+          return { twoFactor: config.twoFactor };
+        }
+        if (method === 'settings.get') return config.settings;
+        if (method === 'settings.update' || method === 'settings.reset') {
+          saveConfig({
+            ...config,
+            settings:
+              method === 'settings.reset'
+                ? structuredClone(globalDefaults)
+                : mergeSettings(config.settings, body as SettingsPatch),
+          });
+          files.publish({ topic: 'settings' });
+          return config.settings;
+        }
+        if (method.startsWith('forwards.'))
+          return files.forwardCall(method, nodeID, target, body);
+        if (method.startsWith('downloads.'))
+          return files.downloadCall(method, nodeID, target, body, owner);
+        for (const node of data.nodes) {
+          if (
+            node.admission === 'invited' &&
+            node.key_expires_at &&
+            Date.parse(node.key_expires_at) <= Date.now()
+          ) {
+            node.admission = 'expired';
+            node.status = 'expired';
+            files.publish({ topic: 'nodes' }, node.id);
+          }
+        }
+        if (method === 'nodes.list') {
+          for (const node of data.nodes)
+            if (node.online) node.last_seen = new Date().toISOString();
+          return data.nodes;
+        }
+
+        if (method === 'commands.get' || method === 'commands.summary') {
+          const command = data.commands.find((c) => c.id === target);
+          if (!command) throw mockError(404, 'not found', 'not_found');
+          if (method === 'commands.get') return command;
+          if (command.node_id !== nodeID)
+            throw mockError(404, 'not found', 'not_found');
+          return { ...command, stdout: null, stderr: null };
+        }
+        let node = data.nodes.find((n) => n.id === nodeID);
+        const create = method === 'nodes.add';
+        if (create || method === 'nodes.enroll') {
+          if (create) {
+            if (
+              typeof body.name !== 'string' ||
+              !/^[\p{L}\p{N}_.-]{1,64}$/u.test(body.name)
+            ) {
+              throw mockError(400, 'invalid node name', 'invalid_name');
+            }
+            if (localNameTaken(body.name) || nameTaken(body.name)) {
+              throw mockError(409, 'node name already exists', 'name_exists');
+            }
+            node = {
+              id: String(nextNodeID++),
+              name: body.name,
+              online: false,
+              admission: 'invited',
+              join_mode: 'key',
+              status: 'pending',
+              created_at: new Date().toISOString(),
+              info: {
+                hostname: '',
+                os: '',
+                platform: '',
+                kernel: '',
+                arch: '',
+                cpus: 0,
+                cpu_model: '',
+                uptime_seconds: 0,
+              },
+              last_seen: '0001-01-01T00:00:00Z',
+            };
+            data.nodes.unshift(node);
+          }
+          if (!node) {
+            throw mockError(404, 'not found', 'not_found');
+          }
+          if (
+            node.join_mode !== 'key' ||
+            !['invited', 'expired'].includes(node.admission)
+          ) {
+            throw mockError(
+              409,
+              'node admission state does not allow this operation',
+            );
+          }
+          if (nameTaken(node.name, node.id)) {
+            throw mockError(409, 'node name already exists', 'name_exists');
+          }
+          node.admission = 'invited';
+          node.status = 'pending';
+          const expires_at = new Date(Date.now() + 86400_000).toISOString();
+          node.key_expires_at = expires_at;
+          const key =
+            'px1_' +
+            Buffer.from(
+              JSON.stringify({
+                v: 1,
+                port: server.config.server.port,
+                node_id: node.id,
+                name: node.name,
+                token: randomBytes(32).toString('hex'),
+                expires_at,
+              }),
+            ).toString('base64url');
+          files.publish({ topic: 'nodes' }, node.id);
+          return { node, key, expires_at };
+        }
+        if (!node) {
+          throw mockError(404, 'not found', 'not_found');
+        }
+        if (method === 'nodes.approve' || method === 'nodes.reject') {
+          if (node.join_mode !== 'request' || node.admission !== 'review') {
+            throw mockError(
+              409,
+              'node admission state does not allow this operation',
+            );
+          }
+          node.admission = method === 'nodes.approve' ? 'approved' : 'rejected';
+          node.status = method === 'nodes.approve' ? 'offline' : 'rejected';
+          node.online = false;
+          if (method === 'nodes.approve')
+            node.joined_at = new Date().toISOString();
+          files.publish({ topic: 'nodes' }, node.id);
+          return node;
+        }
+        if (method === 'nodes.get') {
+          return node;
+        }
+        if (method === 'nodes.rename') {
+          if (
+            typeof body.name !== 'string' ||
+            !/^[\p{L}\p{N}_.-]{1,64}$/u.test(body.name) ||
+            Buffer.byteLength(body.name) > 64
+          ) {
+            throw mockError(400, 'invalid node name', 'invalid_name');
+          }
+          if (
+            node.name !== body.name &&
+            (localNameTaken(body.name, node.id) ||
+              (['invited', 'review', 'approved'].includes(node.admission) &&
+                nameTaken(body.name, node.id)))
+          ) {
+            throw mockError(409, 'node name already exists', 'name_exists');
+          }
+          node.name = body.name;
+          data.nodes.sort((a, b) => a.name.localeCompare(b.name));
+          files.publish({ topic: 'nodes' }, node.id);
+          return node;
+        }
+        if (method === 'nodes.remove') {
+          for (const workspace of workspaceSockets.values())
+            workspace.closeNode(node.id);
+          for (const [socket, owner] of owners)
+            if (owner.nodeID === node.id)
+              socket.close(1000, 'mock node removed');
+          files.removeNode(node.id);
+          data.nodes = data.nodes.filter((n) => n.id !== node!.id);
+          data.commands = data.commands.filter((c) => c.node_id !== node!.id);
+          busy.delete(node.id);
+          files.publish({ topic: 'nodes' }, node.id);
+          return { ok: true };
+        }
+        if (method === 'commands.history') {
+          const offset = Number(body.offset || 0);
+          return data.commands
+            .filter((c) => c.node_id === node!.id)
+            .slice(offset, offset + 20)
+            .map((c) => ({ ...c, stdout: null, stderr: null }));
+        }
+        if (method === 'commands.clear') {
+          data.commands = data.commands.filter(
+            (c) =>
+              c.node_id !== node!.id ||
+              c.status === 'queued' ||
+              c.status === 'running',
+          );
+          files.publish({ topic: 'commands', node_id: node.id });
+          return data.commands
+            .filter((c) => c.node_id === node!.id)
+            .slice(0, 20)
+            .map((c) => ({ ...c, stdout: null, stderr: null }));
+        }
+        if (method === 'commands.start') {
+          if (!node.online || busy.has(node.id)) {
+            throw mockError(409, 'node offline or busy', 'node_busy');
+          }
+          if (typeof body.command !== 'string' || !body.command.trim()) {
+            throw mockError(400, 'command required');
+          }
+          const record: MockCommand = {
+            id: randomBytes(16).toString('hex'),
+            node_id: node.id,
+            command: body.command,
+            timeout_seconds: Number(body.timeout_seconds) || 60,
+            status: 'queued',
+            created_at: new Date().toISOString(),
+            stdout: '',
+            stderr: '',
+          };
+          data.commands.unshift(record);
+          busy.set(node.id, record.id);
+          const commandScope = {
+            topic: 'commands' as const,
+            node_id: node.id,
+          };
+          files.publish(commandScope, record.id);
+          later(() => {
+            if (!data.nodes.some((n) => n.id === record.node_id)) return;
+            record.status = 'running';
+            record.stdout = encode('Mock task started…\n');
+            files.publish(commandScope, record.id);
+          }, 650);
+          later(
+            () => {
+              if (!data.nodes.some((n) => n.id === record.node_id)) return;
+              Object.assign(record, commandResult(record.command, node!), {
+                finished_at: new Date().toISOString(),
+              });
+              busy.delete(record.node_id);
+              files.publish(commandScope, record.id);
+            },
+            record.command === 'mock:slow' ? 12000 : 1800,
+          );
+          return record;
+        }
+        throw mockError(404, 'not found', 'not_found');
+      }
       const upgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
         const url = new URL(req.url!, 'http://mock.local');
-        if (url.pathname === '/api/file-sessions') {
-          if (!authenticated(req)) {
-            socket.end('HTTP/1.1 401 Rejected\r\nConnection: close\r\n\r\n');
-            return;
-          }
+        if (!url.pathname.startsWith('/ws/')) return;
+        const reject = (status: number) =>
+          socket.end(
+            `HTTP/1.1 ${status} Rejected\r\nConnection: close\r\n\r\n`,
+          );
+        const session = sessionOf(req) || '';
+        if (req.headers.origin !== originOf(req)) {
+          reject(403);
+          return;
+        }
+        if (url.pathname === '/ws/manage') {
           sockets.handleUpgrade(req, socket, head, (ws) => {
-            owners.set(ws, { nodeID: '', session: sessionOf(req) });
+            if (!authenticated(req)) {
+              ws.send(JSON.stringify({ type: 'unauthenticated' }));
+              ws.close(1008, 'login required');
+              return;
+            }
+            owners.set(ws, { nodeID: '', session });
             ws.once('close', () => owners.delete(ws));
-            files.open(ws, sessionOf(req));
+            const owner = files.open(ws, session, chinese(req, url));
+            workspaceSockets.set(
+              ws,
+              mockStreams(
+                ws,
+                () => files.chinese(owner),
+                (stream, type, setup) => {
+                  if (type === 'file.open' && setup.request) {
+                    fileSocket(stream, files, owner, {
+                      node: setup.node,
+                      request: setup.request,
+                    });
+                    return;
+                  }
+                  const node = data.nodes.find((n) => n.id === setup.node);
+                  if (
+                    type !== 'terminal.open' ||
+                    !node?.online ||
+                    (terminalSlots.get(node.id) || 0) >= 8
+                  ) {
+                    stream.send(
+                      JSON.stringify({
+                        type: 'term_exit',
+                        error: message(
+                          files.chinese(owner),
+                          'node offline or terminal limit reached',
+                          'terminal_unavailable',
+                        ),
+                      }),
+                    );
+                    stream.close();
+                    return;
+                  }
+                  stream.send(JSON.stringify({ type: 'term_ready' }));
+                  openTerminal(stream, node, setup.cwd || '');
+                },
+              ),
+            );
+            ws.once('close', () => {
+              workspaceSockets.delete(ws);
+              for (const [client, page] of owners)
+                if (page.owner === owner)
+                  client.close(1000, 'page disconnected');
+            });
+            ws.on('message', async (raw, binary) => {
+              if (binary) return;
+              let request;
+              try {
+                request = JSON.parse(raw.toString());
+                if (request.type !== 'request') return;
+                if (req.headers.cookie?.includes('probex_mock_weak_network=1'))
+                  await delay(1200);
+                if (ws.readyState !== 1) return;
+                const result = manage(
+                  request.method,
+                  request.node || '',
+                  request.target || '',
+                  request.params || {},
+                  owner,
+                );
+                ws.send(
+                  JSON.stringify({ type: 'response', id: request.id, result }),
+                );
+              } catch (e) {
+                const failure = e as Error & { status?: number; code?: string };
+                ws.send(
+                  JSON.stringify({
+                    type: 'response',
+                    id: request?.id,
+                    error: {
+                      status: failure.status || 400,
+                      code: failure.code || 'invalid_request',
+                      message: message(
+                        files.chinese(owner),
+                        failure.message,
+                        failure.code || 'invalid_request',
+                      ),
+                    },
+                  }),
+                );
+              }
+            });
           });
           return;
         }
-        const match = url.pathname.match(/^\/api\/nodes\/([^/]+)\/terminal$/);
-        if (!match) return;
+        if (!authenticated(req)) {
+          reject(401);
+          return;
+        }
+        if (url.pathname === '/ws/files') {
+          const owner = url.searchParams.get('file_session') || '';
+          if (!files.owns(owner, session)) {
+            reject(403);
+            return;
+          }
+          sockets.handleUpgrade(req, socket, head, (ws) => {
+            owners.set(ws, { nodeID: '', session, owner });
+            ws.once('close', () => owners.delete(ws));
+            fileSocket(ws, files, owner);
+          });
+          return;
+        }
+        const match = url.pathname.match(/^\/ws\/terminal\/([^/]+)$/);
+        if (!match) {
+          reject(404);
+          return;
+        }
         const node = data.nodes.find((n) => n.id === match[1]);
         const status = !authenticated(req)
           ? 401
@@ -113,23 +648,13 @@ export function mockPlugin(): Plugin {
         sockets.handleUpgrade(req, socket, head, (ws) => {
           owners.set(ws, { nodeID: node!.id, session: sessionOf(req) });
           ws.once('close', () => owners.delete(ws));
-          const slots = terminalSlots;
-          slots.set(node!.id, (slots.get(node!.id) || 0) + 1);
-          terminal(
-            ws,
-            node!,
-            () => {
-              const count = (slots.get(node!.id) || 1) - 1;
-              if (count) slots.set(node!.id, count);
-              else slots.delete(node!.id);
-            },
-            url.searchParams.get('cwd') || '',
-          );
+          openTerminal(ws, node!, url.searchParams.get('cwd') || '');
         });
       };
       server.httpServer!.on('upgrade', upgrade);
       server.httpServer!.once('close', () => {
         files.reset();
+        for (const session of sessions.keys()) revoke(session);
         for (const timer of timers) clearTimeout(timer);
         for (const socket of sockets.clients) socket.terminate();
         sockets.close();
@@ -137,8 +662,38 @@ export function mockPlugin(): Plugin {
       });
       server.middlewares.use(async (req, res, next) => {
         const url = new URL(req.url!, 'http://mock.local');
+        const zh = chinese(req, url);
+        const problem = (
+          status: number,
+          error: string,
+          code = 'invalid_request',
+        ) => json(res, status, { error: message(zh, error, code), code });
+        if (url.pathname === '/healthz') {
+          json(res, 200, { status: 'ok' });
+          return;
+        }
         if (!url.pathname.startsWith('/api/')) {
           next();
+          return;
+        }
+        const webRoute = [
+          '/api/login',
+          '/api/logout',
+          '/api/mock/scenario',
+        ].includes(url.pathname);
+        const attachment =
+          /^\/api\/(downloads\/[^/]+|nodes\/[^/]+\/preview)$/.test(
+            url.pathname,
+          );
+        if (
+          !(webRoute && req.method === 'POST') &&
+          !(attachment && ['GET', 'HEAD'].includes(req.method!))
+        ) {
+          problem(404, 'not found', 'not_found');
+          return;
+        }
+        if (req.headers.origin && req.headers.origin !== originOf(req)) {
+          problem(403, 'origin rejected');
           return;
         }
         try {
@@ -166,12 +721,41 @@ export function mockPlugin(): Plugin {
           const path = url.pathname.slice(5),
             method = req.method;
           if (path === 'login' && method === 'POST') {
-            if (body.token !== 'mock') {
-              problem(res, 401, 'invalid token');
+            if (typeof body.challenge === 'string') {
+              const challenge = challenges.get(body.challenge);
+              if (!challenge || challenge.expires <= Date.now()) {
+                challenges.delete(body.challenge);
+                problem(
+                  400,
+                  'login challenge expired',
+                  'login_challenge_expired',
+                );
+                return;
+              }
+              if (!validMockCode(body.code)) {
+                if (++challenge.attempts === 5)
+                  challenges.delete(body.challenge);
+                problem(400, 'incorrect verification code', 'invalid_2fa_code');
+                return;
+              }
+              challenges.delete(body.challenge);
+            } else if (body.password !== config.password) {
+              problem(401, 'invalid password');
+              return;
+            } else if (config.twoFactor) {
+              revoke(sessionOf(req));
+              json(res, 200, { challenge: loginChallenge() });
               return;
             }
+            revoke(sessionOf(req));
             const session = randomBytes(16).toString('hex');
-            sessions.add(session);
+            sessions.set(
+              session,
+              setTimeout(
+                () => revoke(session),
+                config.settings.server.sessionHours * 3600_000,
+              ),
+            );
             res.setHeader(
               'Set-Cookie',
               `probex_mock_session=${session}; Path=/; HttpOnly; SameSite=Strict`,
@@ -180,24 +764,17 @@ export function mockPlugin(): Plugin {
             return;
           }
           if (!authenticated(req)) {
-            problem(res, 401, 'login required');
+            problem(401, 'login required');
             return;
           }
-          if (files.handle(req, res, url, body, raw, sessionOf(req))) return;
-          if (path === 'session') {
-            json(res, 200, { authenticated: true });
-            return;
-          }
+          if (attachment && files.handle(req, res, url, sessionOf(req))) return;
           if (path === 'logout' && method === 'POST') {
             const session = sessionOf(req);
-            if (session) sessions.delete(session);
+            revoke(session);
             res.setHeader(
               'Set-Cookie',
               'probex_mock_session=; Path=/; Max-Age=0',
             );
-            for (const [socket, owner] of owners)
-              if (owner.session === session)
-                socket.close(1000, 'mock sign out');
             json(res, 200, { ok: true });
             return;
           }
@@ -231,266 +808,21 @@ export function mockPlugin(): Plugin {
                 files.publish({ topic: 'forwards', node_id: node.id });
               }
             } else {
-              problem(res, 400, 'unknown mock scenario');
+              problem(400, 'unknown mock scenario');
               return;
             }
             if (body.scenario === 'offline') files.offline();
             json(res, 200, { ok: true });
             return;
           }
-          for (const node of data.nodes) {
-            if (
-              node.admission === 'invited' &&
-              node.key_expires_at &&
-              Date.parse(node.key_expires_at) <= Date.now()
-            ) {
-              node.admission = 'expired';
-              node.status = 'expired';
-              files.publish({ topic: 'nodes' }, node.id);
-            }
-          }
-          if (path === 'nodes' && method === 'GET') {
-            for (const node of data.nodes)
-              if (node.online) node.last_seen = new Date().toISOString();
-            json(res, 200, data.nodes);
-            return;
-          }
-          const parts = path.split('/');
-          if (parts[0] === 'commands' && method === 'GET') {
-            const command = data.commands.find((c) => c.id === parts[1]);
-            if (!command) problem(res, 404, 'not found');
-            else json(res, 200, command);
-            return;
-          }
-          let node = data.nodes.find((n) => n.id === parts[1]);
-          const create = path === 'nodes' && method === 'POST';
-          if (
-            create ||
-            (parts[0] === 'nodes' &&
-              parts[2] === 'enrollment' &&
-              method === 'POST')
-          ) {
-            if (create) {
-              if (
-                typeof body.name !== 'string' ||
-                !/^[\p{L}\p{N}_.-]{1,64}$/u.test(body.name)
-              ) {
-                problem(res, 400, 'invalid node name');
-                return;
-              }
-              if (nameTaken(body.name)) {
-                problem(res, 409, 'node name already exists');
-                return;
-              }
-              node = {
-                id: String(nextNodeID++),
-                name: body.name,
-                online: false,
-                admission: 'invited',
-                join_mode: 'key',
-                status: 'pending',
-                created_at: new Date().toISOString(),
-                info: {
-                  hostname: '',
-                  os: '',
-                  platform: '',
-                  kernel: '',
-                  arch: '',
-                  cpus: 0,
-                  cpu_model: '',
-                  uptime_seconds: 0,
-                },
-                last_seen: '0001-01-01T00:00:00Z',
-              };
-              data.nodes.unshift(node);
-            }
-            if (!node) {
-              problem(res, 404, 'not found');
-              return;
-            }
-            if (
-              node.join_mode !== 'key' ||
-              !['invited', 'expired'].includes(node.admission)
-            ) {
-              problem(
-                res,
-                409,
-                'node admission state does not allow this operation',
-              );
-              return;
-            }
-            if (nameTaken(node.name, node.id)) {
-              problem(res, 409, 'node name already exists');
-              return;
-            }
-            node.admission = 'invited';
-            node.status = 'pending';
-            const expires_at = new Date(Date.now() + 86400_000).toISOString();
-            node.key_expires_at = expires_at;
-            const key =
-              'px1_' +
-              Buffer.from(
-                JSON.stringify({
-                  v: 1,
-                  port: server.config.server.port,
-                  node_id: node.id,
-                  name: node.name,
-                  token: randomBytes(32).toString('hex'),
-                  expires_at,
-                }),
-              ).toString('base64url');
-            files.publish({ topic: 'nodes' }, node.id);
-            json(res, create ? 201 : 200, { node, key, expires_at });
-            return;
-          }
-          if (!node) {
-            problem(res, 404, 'not found');
-            return;
-          }
-          if (
-            parts.length === 3 &&
-            ['approve', 'reject'].includes(parts[2]) &&
-            method === 'POST'
-          ) {
-            if (node.join_mode !== 'request' || node.admission !== 'review') {
-              problem(
-                res,
-                409,
-                'node admission state does not allow this operation',
-              );
-              return;
-            }
-            node.admission = parts[2] === 'approve' ? 'approved' : 'rejected';
-            node.status = parts[2] === 'approve' ? 'offline' : 'rejected';
-            node.online = false;
-            if (parts[2] === 'approve')
-              node.joined_at = new Date().toISOString();
-            files.publish({ topic: 'nodes' }, node.id);
-            json(res, 200, node);
-            return;
-          }
-          if (parts.length === 2 && method === 'GET') {
-            json(res, 200, node);
-            return;
-          }
-          if (parts.length === 2 && method === 'PATCH') {
-            if (
-              typeof body.name !== 'string' ||
-              !/^[\p{L}\p{N}_.-]{1,64}$/u.test(body.name) ||
-              Buffer.byteLength(body.name) > 64
-            ) {
-              problem(res, 400, 'invalid node name');
-              return;
-            }
-            if (
-              ['invited', 'review', 'approved'].includes(node.admission) &&
-              nameTaken(body.name, node.id)
-            ) {
-              problem(res, 409, 'node name already exists');
-              return;
-            }
-            node.name = body.name;
-            data.nodes.sort((a, b) => a.name.localeCompare(b.name));
-            files.publish({ topic: 'nodes' }, node.id);
-            json(res, 200, node);
-            return;
-          }
-          if (parts.length === 2 && method === 'DELETE') {
-            for (const [socket, owner] of owners)
-              if (owner.nodeID === node.id)
-                socket.close(1000, 'mock node removed');
-            files.removeNode(node.id);
-            data.nodes = data.nodes.filter((n) => n.id !== node!.id);
-            data.commands = data.commands.filter((c) => c.node_id !== node!.id);
-            busy.delete(node.id);
-            files.publish({ topic: 'nodes' }, node.id);
-            json(res, 200, { ok: true });
-            return;
-          }
-          if (parts[2] === 'commands' && method === 'GET') {
-            const offset = Number(url.searchParams.get('offset') || 0);
-            json(
-              res,
-              200,
-              data.commands
-                .filter((c) => c.node_id === node!.id)
-                .slice(offset, offset + 20)
-                .map((c) => ({ ...c, stdout: null, stderr: null })),
-            );
-            return;
-          }
-          if (parts[2] === 'commands' && method === 'DELETE') {
-            data.commands = data.commands.filter(
-              (c) =>
-                c.node_id !== node!.id ||
-                c.status === 'queued' ||
-                c.status === 'running',
-            );
-            files.publish({ topic: 'commands', node_id: node.id });
-            json(
-              res,
-              200,
-              data.commands
-                .filter((c) => c.node_id === node!.id)
-                .slice(0, 20)
-                .map((c) => ({ ...c, stdout: null, stderr: null })),
-            );
-            return;
-          }
-          if (parts[2] === 'commands' && method === 'POST') {
-            if (!node.online || busy.has(node.id)) {
-              problem(res, 409, 'node offline or busy');
-              return;
-            }
-            if (typeof body.command !== 'string' || !body.command.trim()) {
-              problem(res, 400, 'command required');
-              return;
-            }
-            const record: MockCommand = {
-              id: randomBytes(16).toString('hex'),
-              node_id: node.id,
-              command: body.command,
-              timeout_seconds: Number(body.timeout_seconds) || 60,
-              status: 'queued',
-              created_at: new Date().toISOString(),
-              stdout: '',
-              stderr: '',
-            };
-            data.commands.unshift(record);
-            busy.set(node.id, record.id);
-            const commandScope = {
-              topic: 'commands' as const,
-              node_id: node.id,
-            };
-            files.publish(commandScope, record.id);
-            later(() => {
-              if (!data.nodes.some((n) => n.id === record.node_id)) return;
-              record.status = 'running';
-              record.stdout = encode('Mock task started…\n');
-              files.publish(commandScope, record.id);
-            }, 650);
-            later(
-              () => {
-                if (!data.nodes.some((n) => n.id === record.node_id)) return;
-                Object.assign(record, commandResult(record.command, node!), {
-                  finished_at: new Date().toISOString(),
-                });
-                busy.delete(record.node_id);
-                files.publish(commandScope, record.id);
-              },
-              record.command === 'mock:slow' ? 12000 : 1800,
-            );
-            json(res, 202, record);
-            return;
-          }
-          problem(res, 404, 'not found');
+          problem(404, 'not found', 'not_found');
         } catch (error) {
           server.config.logger.error(`Mock API: ${String(error)}`);
-          problem(res, 500, 'mock request failed');
+          problem(500, 'mock request failed', 'internal');
         }
       });
       server.config.logger.info(
-        'Probex Mock: token=mock; 27 nodes; simulated API/terminals; data resets on restart.',
+        'Probex Mock: 27 nodes; simulated API/terminals; node data resets on restart.',
       );
     },
   };

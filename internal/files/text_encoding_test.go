@@ -1,10 +1,19 @@
-package server
+package files
 
 import (
 	"bytes"
+	"context"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
+
+func decodeText(data []byte, enc string) (string, string, bool, error) {
+	meta := TextMeta{Size: int64(len(data)), Encoding: enc}
+	var dst bytes.Buffer
+	err := decodeTextStream(context.Background(), iotest.OneByteReader(bytes.NewReader(data)), &meta, func(p []byte) error { _, err := dst.Write(p); return err })
+	return dst.String(), meta.Encoding, meta.BOM, err
+}
 
 func TestTextEncodingRoundTripPreservesBytes(t *testing.T) {
 	cases := []struct {

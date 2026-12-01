@@ -5,14 +5,9 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/url"
 	"probex/internal/protocol"
 	"probex/internal/tunnel"
-	"strings"
 	"time"
-
-	"github.com/coder/websocket"
-	"github.com/coder/websocket/wsjson"
 )
 
 func (s *session) startStream(m protocol.Message) error {
@@ -35,7 +30,7 @@ func (s *session) startStream(m protocol.Message) error {
 		defer func() { s.mu.Lock(); delete(s.streams, m.ID); s.mu.Unlock() }()
 		if err := s.runStream(ctx, m); err != nil && ctx.Err() == nil {
 			if err := s.send(protocol.Message{Type: "stream_error", ID: m.ID, Error: err.Error()}); err != nil {
-				s.conn.CloseNow()
+				s.conn.Close()
 			}
 		}
 	}()
@@ -76,23 +71,22 @@ func (s *session) runStream(ctx context.Context, m protocol.Message) error {
 		}()
 	}
 
-	u, err := url.Parse(s.endpoint)
+	conn, err := s.dial(setup, protocol.NativeHello{Purpose: "data", NodeID: s.identity.ID, Key: s.identity.Key, StreamID: m.ID, StreamPurpose: m.Purpose, Ticket: m.Ticket})
 	if err != nil {
 		return err
 	}
-	u.Path = strings.TrimRight(u.Path, "/") + "/data"
-	conn, response, err := websocket.Dial(setup, u.String(), &websocket.DialOptions{HTTPClient: s.client, HTTPHeader: s.identity.headers()})
-	if err != nil {
-		if response != nil && response.Body != nil {
-			defer response.Body.Close()
-			return rejectedResponse(response)
-		}
+	defer conn.Close()
+	var reply protocol.Message
+	if err := protocol.NewNativeSession(conn).ReadJSON(setup, &reply); err != nil {
 		return err
 	}
-	defer conn.CloseNow()
-	if err := wsjson.Write(setup, conn, tunnel.Hello{NodeID: s.identity.ID, ID: m.ID, Purpose: m.Purpose, Ticket: m.Ticket}); err != nil {
-		return err
+	if reply.Type == "error" {
+		return fmt.Errorf("data connection: %s", reply.Error)
 	}
+	if reply.Type != "welcome" || reply.Version != protocol.NativeWireVersion || reply.ID != s.identity.ID {
+		return fmt.Errorf("invalid data connection welcome")
+	}
+	stop()
 	stream := tunnel.New(ctx, conn)
 	if m.Purpose == "terminal" {
 		running = true

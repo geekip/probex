@@ -81,11 +81,6 @@
   width: 80px;
   text-align: right;
 }
-.node-info-heading .node-menu {
-  width: 28px;
-  height: 28px;
-  margin-left: auto;
-}
 .node-link {
   display: flex;
   width: 100%;
@@ -180,6 +175,21 @@
 }
 .detail-card h2 svg {
   color: var(--muted);
+}
+.node-card-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 20px;
+}
+.node-card-heading h2 {
+  margin: 0;
+}
+.node-card-heading .node-menu {
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
 }
 .device-grid {
   display: grid;

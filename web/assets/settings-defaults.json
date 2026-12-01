@@ -1,0 +1,37 @@
+{
+  "browser": {
+    "editor": {
+      "palette": "default",
+      "font": "Consolas, Menlo, Monaco, \"PingFang SC\", \"Microsoft YaHei\", monospace",
+      "fontSize": 12,
+      "lineHeight": 1.4,
+      "lineNumbers": true,
+      "wordWrap": true,
+      "tabWidth": 2,
+      "indentation": "spaces",
+      "autoSave": false,
+      "previewLines": 500
+    },
+    "terminal": {
+      "palette": "default",
+      "font": "Consolas, Menlo, Monaco, \"PingFang SC\", \"Microsoft YaHei\", monospace",
+      "fontSize": 12,
+      "lineHeight": 1,
+      "cursorStyle": "block",
+      "cursorBlink": true,
+      "confirmPaste": false
+    },
+    "files": {
+      "hidden": true,
+      "columns": ["mtime", "type", "size", "mode", "owner"],
+      "sort": "name",
+      "order": "asc",
+      "directoriesFirst": true,
+      "rowHeight": 28
+    },
+    "transfers": { "conflict": "ask" },
+    "shortcuts": {}
+  },
+  "agent": { "reportInterval": 30 },
+  "server": { "commandTimeout": 60, "historyDays": 0, "sessionHours": 12 }
+}

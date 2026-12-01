@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import type { Notify } from '@/shared/notice';
+  import { onMount, tick, untrack } from 'svelte';
   import { Popover, ContextMenu, DropdownMenu } from 'bits-ui';
   import copyText from 'clipboard-copy';
   import type { Axis } from '@/features/terminal/layout';
@@ -14,9 +15,11 @@
     Rows2,
     SquareTerminal,
     PanelsTopLeft,
+    Palette,
     ChevronRight,
     Copy,
     ClipboardPaste,
+    Check,
     X,
   } from '@lucide/svelte';
   import { Terminal as XtermTerminal } from '@xterm/xterm';
@@ -24,8 +27,23 @@
   import { FitAddon } from '@xterm/addon-fit';
   import { SearchAddon } from '@xterm/addon-search';
   import { WebLinksAddon } from '@xterm/addon-web-links';
-  import { dark, t } from '@/shared/settings.svelte';
+  import { dark, language, t } from '@/shared/settings.svelte';
+  import { openStream, type BrowserStream } from '@/shared/rpc';
   import type { Confirmation } from '@/shared/components/ConfirmDialog.svelte';
+  import { terminalTheme, terminalThemes } from '@/app/settings/palettes';
+  import {
+    browserSettings,
+    saveSettings,
+  } from '@/app/settings/preferences.svelte';
+
+  import {
+    defaultShortcut,
+    keystroke,
+    shortcut,
+    shortcutsFor,
+    type Actions,
+  } from '@/app/settings/shortcuts';
+  import ShortcutHint from '@/shared/components/ShortcutHint.svelte';
 
   let {
     nodeID,
@@ -45,7 +63,7 @@
     name: string;
     active: boolean;
     online: boolean;
-    onerror: (message: string) => void;
+    onerror: Notify;
     onrequestconfirm: (request: Confirmation) => void;
     focused: boolean;
     splitDisabled: boolean;
@@ -66,7 +84,11 @@
   let contextMenuOpen = $state(false);
   let query = $state('');
   let searchFound = $state<boolean | undefined>();
-  let socket: WebSocket | undefined;
+  let socket: BrowserStream | undefined;
+  const inputQueue: Uint8Array[] = [];
+  let queuedBytes = 0;
+  let inputPending = false;
+  const encoder = new TextEncoder();
   const resizeInterval = 100;
   let resizeTimer: ReturnType<typeof setTimeout> | undefined;
   let sentSize: { cols: number; rows: number } | undefined;
@@ -79,21 +101,34 @@
   async function copySelection() {
     try {
       await copyText(terminal?.getSelection() || '');
-    } catch (error) {
-      onerror(`${t('clipboardError')}: ${(error as Error).message}`);
+    } catch {
+      onerror(t('clipboardError'));
     }
   }
   async function paste() {
     if (!window.isSecureContext || !navigator.clipboard?.readText) {
-      onerror(t('pasteKeyboardHint'));
+      onerror(t('pasteKeyboardHint'), 'info');
       return;
     }
     try {
-      terminal?.paste(await navigator.clipboard.readText());
-      terminal?.focus();
-    } catch (error) {
-      onerror(`${t('pasteDenied')}: ${(error as Error).message}`);
+      pasteText(await navigator.clipboard.readText());
+    } catch {
+      onerror(t('pasteDenied'), 'warning');
     }
+  }
+  function pasteText(text: string) {
+    const send = () => {
+      terminal?.paste(text);
+      terminal?.focus();
+    };
+    if (browserSettings.terminal.confirmPaste && /[\r\n]/.test(text))
+      onrequestconfirm({
+        title: 'settingsPasteTitle',
+        description: 'settingsPasteDescription',
+        confirmLabel: 'paste',
+        action: send,
+      });
+    else send();
   }
   function clear() {
     terminal?.clear();
@@ -105,25 +140,22 @@
   }
 
   let ended = false;
-  const palette = () =>
-    dark()
-      ? {
-          background: '#181818',
-          foreground: '#e5e5e5',
-          cursor: '#ededed',
-          selectionBackground: '#3b3b3b',
-          black: '#242424',
-        }
-      : {
-          background: '#ffffff',
-          foreground: '#262626',
-          cursor: '#171717',
-          selectionBackground: '#d4d4d4',
-          black: '#222222',
-        };
+  function appearance() {
+    const prefs = browserSettings.terminal;
+    const isDark = dark();
+    return {
+      theme: terminalTheme(prefs.palette, isDark),
+      minimumContrastRatio: isDark ? 1 : 4.5,
+      fontFamily: prefs.font,
+      fontSize: prefs.fontSize,
+      lineHeight: prefs.lineHeight,
+      cursorStyle: prefs.cursorStyle,
+      cursorBlink: prefs.cursorBlink,
+      scrollback: 3000,
+    };
+  }
   function send(value: object) {
-    if (socket?.readyState === WebSocket.OPEN)
-      socket.send(JSON.stringify(value));
+    socket?.send(value);
   }
   function resize() {
     if (active && container?.clientWidth && container?.clientHeight) fit?.fit();
@@ -136,7 +168,7 @@
     clearResizeTimer();
     if (
       !terminal ||
-      socket?.readyState !== WebSocket.OPEN ||
+      status !== 'connected' ||
       reloadPending ||
       disconnectPending
     )
@@ -171,52 +203,79 @@
   function connect() {
     if (!online) {
       status = 'disconnected';
-      onerror(t('nodeOffline'));
+      onerror(t('nodeOffline'), 'warning');
       return;
     }
     status = 'connecting';
     sentSize = undefined;
     disconnectPending = false;
     ended = false;
-    const connection = new WebSocket(
-      `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/api/nodes/${nodeID}/terminal`,
-    );
-    socket = connection;
-    connection.onopen = () => {
-      status = 'connected';
-      if (reloadPending || disconnectPending) {
-        send({ type: 'close' });
-        return;
-      }
-      resize();
-      sendSize();
-      if (focused) terminal?.focus();
-    };
-    connection.onmessage = (event) => {
-      const message = JSON.parse(event.data);
-      if (message.type === 'term_output' && message.data)
-        terminal?.write(
-          Uint8Array.from(atob(message.data), (c) => c.charCodeAt(0)),
-        );
-      if (message.type === 'term_exit') {
-        ended = true;
-        terminal?.writeln(
-          `\r\n[${t('terminalEnded')}${message.error ? ': ' + message.error : ''}]`,
-        );
-      }
-    };
-    connection.onerror = () => {
-      onerror(t('terminalError'));
-    };
-    connection.onclose = () => {
-      clearResizeTimer();
+    try {
+      socket = openStream(
+        'terminal.open',
+        { node: nodeID },
+        {
+          message(frame) {
+            const message = frame as { type: string; error?: string };
+            switch (message.type) {
+              case 'term_ready':
+                status = 'connected';
+                if (reloadPending || disconnectPending) {
+                  send({ type: 'close' });
+                  return;
+                }
+                resize();
+                sendSize();
+                if (focused) terminal?.focus();
+                break;
+              case 'term_exit':
+                ended = true;
+                terminal?.writeln(
+                  '\r\n[' +
+                    t('terminalEnded') +
+                    (message.error ? ': ' + message.error : '') +
+                    ']',
+                );
+                break;
+              case 'term_input_ack':
+                inputPending = false;
+                sendInput();
+                break;
+            }
+          },
+          data(bytes) {
+            const connection = socket;
+            terminal?.write(bytes, () => connection?.send('ack'));
+          },
+          end(error) {
+            socket = undefined;
+            inputQueue.length = 0;
+            queuedBytes = 0;
+            inputPending = false;
+            clearResizeTimer();
+            status = 'disconnected';
+            if (reloadPending && !error) {
+              reloadPending = false;
+              terminal?.write('\x1bc');
+              connect();
+            } else {
+              reloadPending = false;
+              if (!ended) terminal?.writeln('\r\n[' + t('disconnected') + ']');
+            }
+          },
+        },
+      );
+    } catch (failure) {
       status = 'disconnected';
-      if (reloadPending) {
-        reloadPending = false;
-        terminal?.write('\x1bc');
-        connect();
-      } else if (!ended) terminal?.writeln(`\r\n[${t('disconnected')}]`);
-    };
+      onerror((failure as Error).message);
+    }
+  }
+  function sendInput() {
+    if (inputPending || !inputQueue.length || status !== 'connected') return;
+    const bytes = inputQueue.shift()!;
+    queuedBytes -= bytes.length;
+    inputPending = true;
+    socket?.write(bytes);
   }
   export function hasSession() {
     return status === 'connecting' || status === 'connected';
@@ -233,12 +292,12 @@
     } else restart();
   }
   function restart() {
-    if (socket?.readyState === WebSocket.OPEN) {
+    if (status === 'connected') {
       reloadPending = true;
       send({ type: 'close' });
-    } else if (socket?.readyState === WebSocket.CONNECTING) {
+    } else if (status === 'connecting') {
       reloadPending = true;
-    } else if (status !== 'connecting') {
+    } else {
       terminal?.write('\x1bc');
       connect();
     }
@@ -256,6 +315,43 @@
       },
     });
   }
+  let searchRequested = false;
+  function chooseTheme(palette: string) {
+    void saveSettings({ browser: { terminal: { palette } } }).catch(
+      (failure: Error) => onerror(failure.message),
+    );
+  }
+  const terminalActions = $derived.by(() => {
+    const actions: Actions = {
+      searchTerminal: () => void openSearch(),
+      clearTerminal: clear,
+    };
+    if (hasSelection) actions.copyTerminal = () => void copySelection();
+    if (status === 'connected') actions.pasteTerminal = () => void paste();
+    if (!splitDisabled && online) {
+      actions.splitHorizontal = () => split('horizontal');
+      actions.splitVertical = () => split('vertical');
+    }
+    if (online) actions.reconnectTerminal = reload;
+    if (hasSession()) actions.exitTerminal = stop;
+    return actions;
+  });
+  const terminalShortcuts = shortcutsFor(
+    'terminal',
+    () => browserSettings.shortcuts,
+    () => terminalActions,
+  );
+  function nativePasteKey(event: KeyboardEvent) {
+    const defaultPaste = defaultShortcut('pasteTerminal');
+    return (
+      keystroke(event) === defaultPaste &&
+      shortcut(browserSettings.shortcuts, 'pasteTerminal') === defaultPaste
+    );
+  }
+  function handleKeydown(event: KeyboardEvent) {
+    if (active && !searchOpen && !contextMenuOpen && !nativePasteKey(event))
+      terminalShortcuts(event);
+  }
   $effect(() => {
     if (!searchOpen) {
       searchFound = undefined;
@@ -264,8 +360,11 @@
     }
   });
   $effect(() => {
-    const theme = palette();
-    if (terminal) terminal.options.theme = theme;
+    const options = appearance();
+    if (terminal) {
+      terminal.options = options;
+      untrack(resize);
+    }
   });
   $effect(() => {
     const visible = active,
@@ -284,51 +383,47 @@
     if (!visible || !focused) searchOpen = false;
   });
   onMount(() => {
-    terminal = new XtermTerminal({
-      cursorBlink: true,
-      fontSize: 12,
-      fontFamily: '"SFMono-Regular", Consolas, "Liberation Mono", monospace',
-      scrollback: 3000,
-      theme: palette(),
-    });
+    terminal = new XtermTerminal(appearance());
     fit = new FitAddon();
     searchAddon = new SearchAddon();
     terminal.loadAddon(fit);
     terminal.loadAddon(searchAddon);
     terminal.loadAddon(new WebLinksAddon());
     terminal.open(container);
+    // Leave browser paste available without sending Ctrl+V to the shell.
+    terminal.attachCustomKeyEventHandler((event) => !nativePasteKey(event));
     resize();
-    const keydown = (event: KeyboardEvent) => {
-      if (
-        active &&
-        (event.ctrlKey || event.metaKey) &&
-        event.key.toLowerCase() === 'f'
-      ) {
-        event.preventDefault();
-        event.stopPropagation();
-        void openSearch();
-      }
-    };
     const terminalPane = pane;
-    terminalPane.addEventListener('keydown', keydown, true);
+    const handlePaste = (event: ClipboardEvent) => {
+      const text = event.clipboardData?.getData('text/plain');
+      if (
+        !browserSettings.terminal.confirmPaste ||
+        !text ||
+        !/[\r\n]/.test(text)
+      )
+        return;
+      event.preventDefault();
+      event.stopPropagation();
+      pasteText(text);
+    };
+    terminalPane.addEventListener('paste', handlePaste, true);
     const data = terminal.onData((text) => {
-      if ((socket?.bufferedAmount || 0) > 65536) {
-        onerror(t('error'));
-        socket?.close();
+      if (status !== 'connected') return;
+      const bytes = encoder.encode(text);
+      if (queuedBytes + bytes.length > 1024 * 1024) {
+        onerror(t('terminalInputBusy'), 'warning');
         return;
       }
-      const bytes = new TextEncoder().encode(text);
+      queuedBytes += bytes.length;
       for (let i = 0; i < bytes.length; i += 8192)
-        send({
-          type: 'input',
-          data: btoa(String.fromCharCode(...bytes.subarray(i, i + 8192))),
-        });
+        inputQueue.push(bytes.subarray(i, i + 8192));
+      sendInput();
     });
     const selection = terminal.onSelectionChange(
       () => (hasSelection = !!terminal?.hasSelection()),
     );
     const size = terminal.onResize(() => {
-      if (resizeTimer === undefined && socket?.readyState === WebSocket.OPEN)
+      if (resizeTimer === undefined && status === 'connected')
         resizeTimer = setTimeout(sendSize, resizeInterval);
     });
     const observer = new ResizeObserver(resize);
@@ -338,18 +433,12 @@
     return () => {
       reloadPending = false;
       clearResizeTimer();
-      terminalPane.removeEventListener('keydown', keydown, true);
+      terminalPane.removeEventListener('paste', handlePaste, true);
       observer.disconnect();
       data.dispose();
       selection.dispose();
       size.dispose();
-      if (socket) {
-        socket.onclose = null;
-        socket.onmessage = null;
-        socket.onerror = null;
-        socket.onopen = null;
-        socket.close();
-      }
+      socket?.cancel();
       terminal?.dispose();
     };
   });
@@ -358,15 +447,15 @@
 {#snippet splitItems(Item: typeof DropdownMenu.Item | typeof ContextMenu.Item)}
   <Item
     class="menu-item"
-    disabled={splitDisabled || !online}
-    onSelect={() => split('horizontal')}
+    disabled={!terminalActions.splitHorizontal}
+    onSelect={() => terminalActions.splitHorizontal?.()}
   >
     <Columns2 size={14} />{t('splitHorizontal')}
   </Item>
   <Item
     class="menu-item"
-    disabled={splitDisabled || !online}
-    onSelect={() => split('vertical')}
+    disabled={!terminalActions.splitVertical}
+    onSelect={() => terminalActions.splitVertical?.()}
   >
     <Rows2 size={14} />{t('splitVertical')}
   </Item>
@@ -374,10 +463,18 @@
 {#snippet connectionItems(
   Item: typeof DropdownMenu.Item | typeof ContextMenu.Item,
 )}
-  <Item class="menu-item" disabled={!online} onSelect={reload}>
+  <Item
+    class="menu-item"
+    disabled={!terminalActions.reconnectTerminal}
+    onSelect={() => terminalActions.reconnectTerminal?.()}
+  >
     <RotateCw size={14} />{t('reconnect')}
   </Item>
-  <Item class="menu-item" disabled={!hasSession()} onSelect={stop}>
+  <Item
+    class="menu-item"
+    disabled={!terminalActions.exitTerminal}
+    onSelect={() => terminalActions.exitTerminal?.()}
+  >
     <OctagonX size={14} />{t('disconnectTerminal')}
   </Item>
 {/snippet}
@@ -389,6 +486,7 @@
     aria-label={`${name} ${t('terminalHint')}`}
     onpointerdown={() => onactivate()}
     onfocusin={() => onactivate()}
+    onkeydowncapture={handleKeydown}
   >
     <div class="terminal-toolbar">
       <span class="connection-state" aria-label={t(status)} title={t(status)}>
@@ -460,24 +558,76 @@
         <div class="terminal-container" bind:this={container}></div>
       </ContextMenu.Trigger>
       <ContextMenu.Portal>
-        <ContextMenu.Content class="menu">
+        <ContextMenu.Content
+          class="menu"
+          onCloseAutoFocus={(event) => {
+            if (searchRequested) {
+              event.preventDefault();
+              searchRequested = false;
+              terminalActions.searchTerminal?.();
+            }
+          }}
+        >
           <ContextMenu.Item
             class="menu-item"
-            disabled={!hasSelection}
-            onSelect={copySelection}
+            disabled={!terminalActions.copyTerminal}
+            onSelect={() => terminalActions.copyTerminal?.()}
           >
-            <Copy size={14} />{t('copySelection')}
+            <Copy size={14} />{t('copySelection')}<ShortcutHint
+              command="copyTerminal"
+            />
           </ContextMenu.Item>
           <ContextMenu.Item
             class="menu-item"
-            disabled={status !== 'connected'}
-            onSelect={paste}
+            disabled={!terminalActions.pasteTerminal}
+            onSelect={() => terminalActions.pasteTerminal?.()}
           >
-            <ClipboardPaste size={14} />{t('paste')}
+            <ClipboardPaste size={14} />{t('paste')}<ShortcutHint
+              command="pasteTerminal"
+            />
           </ContextMenu.Item>
-          <ContextMenu.Item class="menu-item" onSelect={clear}>
-            <BrushCleaning size={14} />{t('clearTerminal')}
+          <ContextMenu.Item
+            class="menu-item"
+            onSelect={() => (searchRequested = true)}
+          >
+            <Search size={14} />{t('search')}<ShortcutHint
+              command="searchTerminal"
+            />
           </ContextMenu.Item>
+          <ContextMenu.Item
+            class="menu-item"
+            onSelect={() => terminalActions.clearTerminal?.()}
+          >
+            <BrushCleaning size={14} />{t('clearTerminal')}<ShortcutHint
+              command="clearTerminal"
+            />
+          </ContextMenu.Item>
+          <ContextMenu.Sub>
+            <ContextMenu.SubTrigger class="menu-item">
+              <Palette size={14} aria-hidden="true" />{t('theme')}<ChevronRight
+                class="menu-arrow"
+                size={14}
+              />
+            </ContextMenu.SubTrigger>
+            <ContextMenu.SubContent class="menu" sideOffset={4}>
+              <ContextMenu.RadioGroup
+                value={browserSettings.terminal.palette}
+                onValueChange={chooseTheme}
+              >
+                {#each Object.entries(terminalThemes) as [id, theme] (id)}
+                  <ContextMenu.RadioItem value={id} class="menu-item">
+                    <span class="check-slot">
+                      {#if browserSettings.terminal.palette === id}<Check
+                          size={13}
+                        />{/if}
+                    </span>{language() === 'zh'
+                      ? (theme.nameZh ?? theme.name)
+                      : theme.name}
+                  </ContextMenu.RadioItem>
+                {/each}
+              </ContextMenu.RadioGroup>
+            </ContextMenu.SubContent>
+          </ContextMenu.Sub>
           <ContextMenu.Separator class="menu-separator" />
           <ContextMenu.Sub>
             <ContextMenu.SubTrigger

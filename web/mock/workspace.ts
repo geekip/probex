@@ -3,10 +3,13 @@ import { readFileSync } from 'node:fs';
 import { posix, win32 } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { WebSocket } from 'ws';
+import { chinese, message as localized } from './language';
 import type { Node } from '@/features/nodes/types';
 import type { FileEntry } from '@/features/files/api';
+import { formatMode, parseMode } from '../src/features/files/permissions';
 import {
   updateKey,
+  type FileChange,
   type UpdateNotice,
   type UpdateScope,
 } from '../src/shared/updates';
@@ -28,9 +31,15 @@ type Transfer = {
   error?: string;
   bytes: Buffer;
   overwrite?: boolean;
+  transport?: 'http' | 'websocket';
   response?: ServerResponse;
   timer?: ReturnType<typeof setTimeout>;
 };
+export const mockError = (
+  status: number,
+  message: string,
+  code = 'invalid_request',
+) => Object.assign(new Error(message), { status, code });
 const id = () => randomBytes(12).toString('hex');
 const version = (bytes: Buffer) =>
   '"' + createHash('sha256').update(bytes).digest('hex') + '"';
@@ -41,12 +50,6 @@ const json = (res: ServerResponse, status: number, value: unknown) => {
   });
   res.end(JSON.stringify(value));
 };
-const problem = (
-  res: ServerResponse,
-  status: number,
-  error: string,
-  code = 'invalid_request',
-) => json(res, status, { error, code });
 const media: Record<string, { bytes: Buffer; mime: string }> =
   Object.fromEntries(
     [
@@ -68,7 +71,12 @@ export function workspace(nodes: () => Node[]) {
   const trees = new Map<string, Map<string, Item>>();
   const owners = new Map<
     string,
-    { socket: WebSocket; session?: string; subscriptions: Set<string> }
+    {
+      socket: WebSocket;
+      session?: string;
+      subscriptions: Set<string>;
+      chinese: boolean;
+    }
   >();
   const uploads = new Map<string, Transfer>(),
     downloads = new Map<string, Transfer>();
@@ -178,6 +186,8 @@ export function workspace(nodes: () => Node[]) {
     }
     add('.hidden', 'hidden fixture\n');
     add('empty.txt');
+    for (const size of [(32 << 20) - 1, 32 << 20, (32 << 20) + 1])
+      add('boundary-' + size + '.bin', '', false, size);
     add('readonly.txt', 'read only fixture\n', false, (2 << 20) + 1);
     add('oversized.txt', '', false, (10 << 20) + 1);
     add('binary.bin', Buffer.from([0, 255, 1]));
@@ -188,9 +198,9 @@ export function workspace(nodes: () => Node[]) {
     );
     for (const [name, fixture] of Object.entries(media))
       add(name, fixture.bytes);
-    for (let i = 0; i < 245; i++)
+    for (let i = 0; i < 10000; i++)
       add(
-        'many/sample-' + String(i).padStart(3, '0') + '.txt',
+        'many/sample-' + String(i).padStart(5, '0') + '.txt',
         'sample ' + i + '\n',
       );
     return result;
@@ -210,7 +220,14 @@ export function workspace(nodes: () => Node[]) {
       overwrite: _____,
       ...metadata
     } = task;
-    const socket = owners.get(task.owner)?.socket;
+    const owner = owners.get(task.owner);
+    const socket = owner?.socket;
+    if (metadata.error && owner?.chinese)
+      metadata.error = localized(
+        true,
+        metadata.error,
+        upload ? 'io_error' : 'download_failed',
+      );
     if (socket?.readyState === 1)
       socket.send(
         JSON.stringify({
@@ -232,8 +249,10 @@ export function workspace(nodes: () => Node[]) {
     for (const task of uploads.values())
       if (task.owner === owner) drop(task, true, 'file session ended');
     for (const task of downloads.values())
-      if (task.owner === owner && task.state !== 'completed')
-        drop(task, false, 'file session ended');
+      if (task.owner === owner) {
+        if (task.state !== 'completed') drop(task, false, 'file session ended');
+        downloads.delete(task.id);
+      }
     owners.delete(owner);
   }
   function stream(task: Transfer) {
@@ -246,10 +265,10 @@ export function workspace(nodes: () => Node[]) {
       return;
     }
     const end = Math.min(task.offset + 32768, task.size);
-    response.write(task.bytes.subarray(task.offset, end));
+    const writable = response.write(task.bytes.subarray(task.offset, end));
     task.offset = end;
-    emit(task, false);
-    task.timer = setTimeout(() => stream(task), 40);
+    if (writable) task.timer = setTimeout(() => stream(task), 0);
+    else response.once('drain', () => stream(task));
   }
   function publish(
     scope: UpdateScope,
@@ -261,21 +280,856 @@ export function workspace(nodes: () => Node[]) {
       if (socket.readyState === 1 && subscriptions.has(key))
         socket.send(JSON.stringify({ ...scope, type, id }));
   }
+  function publishFiles(node: string, source: string, changes: FileChange[]) {
+    if (!changes.length) return;
+    const key = updateKey({ topic: 'files' });
+    for (const [id, { socket, subscriptions }] of owners)
+      if (socket.readyState === 1 && subscriptions.has(key))
+        socket.send(
+          JSON.stringify({
+            topic: 'files',
+            type: 'change',
+            node_id: node,
+            changes,
+            self: id === source,
+          }),
+        );
+  }
+  function transferError(status: number, code: string, message: string): never {
+    throw mockError(status, message, code);
+  }
+  function transferNode(id: string) {
+    const node = nodes().find((n) => n.id === id);
+    if (!node) return transferError(404, 'not_found', 'node not found');
+    if (!node.online) return transferError(409, 'node_offline', 'node offline');
+    return node;
+  }
+  function downloadItem(task: Transfer) {
+    const item = tree(transferNode(task.node_id)).get(task.path);
+    if (!item || item.entry.type !== 'file')
+      return transferError(404, 'not_found', 'source file not found');
+    if (item.entry.size !== task.size)
+      return transferError(409, 'file_changed', 'file changed before download');
+    return item;
+  }
+  function downloadCall(
+    method: string,
+    nodeID: string,
+    target: string,
+    params: Record<string, unknown>,
+    owner: string,
+  ) {
+    if (!owners.has(owner))
+      return transferError(410, 'cancelled', 'file session ended');
+    if (method === 'downloads.create') {
+      const node = transferNode(nodeID),
+        source = paths(node).absolute(String(params.path || '')),
+        item = tree(node).get(source);
+      if (!item) return transferError(404, 'not_found', 'file not found');
+      if (item.entry.type !== 'file')
+        return transferError(400, 'invalid_request', 'regular file required');
+      const size = item.entry.size!;
+      const task: Transfer = {
+        id: id(),
+        owner,
+        node_id: nodeID,
+        path: source,
+        size,
+        offset: 0,
+        state: 'queued',
+        bytes: Buffer.alloc(0),
+        transport: size > 32 << 20 ? 'http' : 'websocket',
+      };
+      downloads.set(task.id, task);
+      return emit(task, false);
+    }
+    const task = downloads.get(target);
+    if (!task || task.owner !== owner)
+      return transferError(404, 'not_found', 'download not found');
+    if (method === 'downloads.cancel') {
+      downloads.delete(task.id);
+      clearTimeout(task.timer);
+      task.response?.destroy();
+    } else if (method === 'downloads.pause' || method === 'downloads.resume') {
+      if (['failed', 'completed'].includes(task.state))
+        return transferError(409, 'transfer_ended', 'download ended');
+      clearTimeout(task.timer);
+      task.state =
+        method === 'downloads.pause'
+          ? 'paused'
+          : task.response
+            ? 'running'
+            : 'queued';
+      if (task.state === 'running') stream(task);
+    }
+    return emit(task, false);
+  }
+  function transferCall(
+    nodeID: string,
+    req: {
+      op: string;
+      id?: string;
+      offset?: number;
+      length?: number;
+      upload?: {
+        path?: string;
+        directory?: string;
+        relative?: string;
+        size: number;
+        overwrite?: boolean;
+      };
+    },
+    owner: string,
+    input: Buffer,
+  ) {
+    if (!owners.has(owner))
+      return transferError(410, 'cancelled', 'file session ended');
+    const node = transferNode(nodeID),
+      entries = tree(node),
+      { path, absolute } = paths(node);
+    if (req.op === 'download.read') {
+      const task = downloads.get(req.id || '');
+      if (
+        !task ||
+        task.node_id !== nodeID ||
+        task.owner !== owner ||
+        task.transport !== 'websocket'
+      )
+        return transferError(404, 'not_found', 'download not found');
+      downloads.delete(task.id);
+      const data = bytes(downloadItem(task));
+      return { reply: { length: data.length, size: data.length }, data };
+    }
+    let task = uploads.get(req.id || '');
+    if (req.op === 'upload.begin') {
+      const body = req.upload;
+      if (
+        !body ||
+        body.size < 0 ||
+        (!body.path && (!body.directory || !body.relative))
+      )
+        return transferError(400, 'invalid_request', 'invalid upload');
+      if (body.relative === 'mock-no-space.bin')
+        return transferError(507, 'no_space', 'Mock: no space left on device');
+      if (
+        body.relative &&
+        (body.path ||
+          path.isAbsolute(body.relative) ||
+          path.normalize(body.relative).split(path.sep)[0] === '..')
+      )
+        return transferError(400, 'invalid_request', 'invalid relative path');
+      const destination = absolute(
+          body.path || path.join(body.directory!, body.relative!),
+        ),
+        existing = entries.get(destination);
+      if (existing?.entry.type && existing.entry.type !== 'file')
+        return transferError(415, 'unsupported', 'regular file required');
+      if (existing && !body.overwrite)
+        return transferError(409, 'exists', 'destination exists');
+      if (entries.get(path.dirname(destination))?.entry.type !== 'directory')
+        return transferError(404, 'not_found', 'parent not found');
+      task = {
+        id: id(),
+        node_id: nodeID,
+        owner,
+        path: destination,
+        size: body.size,
+        offset: 0,
+        state: 'uploading',
+        bytes: Buffer.alloc(0),
+        overwrite: body.overwrite,
+      };
+      uploads.set(task.id, task);
+    } else {
+      if (!task || task.node_id !== nodeID || task.owner !== owner)
+        return transferError(404, 'not_found', 'upload not found');
+      if (req.op === 'upload.write') {
+        if ((req.offset ?? 0) !== task.offset)
+          return transferError(409, 'offset_mismatch', 'offset mismatch');
+        if (
+          input.length !== req.length ||
+          input.length > 8 << 20 ||
+          task.offset + input.length > task.size
+        )
+          return transferError(400, 'invalid_request', 'invalid upload chunk');
+        task.bytes = Buffer.concat([task.bytes, input]);
+        task.offset += input.length;
+      } else if (req.op === 'upload.commit') {
+        if (task.offset !== task.size)
+          return transferError(409, 'offset_mismatch', 'upload incomplete');
+        const existing = entries.get(task.path);
+        if (existing && (!task.overwrite || existing.entry.type !== 'file'))
+          return transferError(409, 'exists', 'destination exists');
+        entries.set(task.path, {
+          entry: {
+            name: path.basename(task.path),
+            path: task.path,
+            type: 'file',
+            size: task.size,
+            mtime: new Date().toISOString(),
+            mode: '-rw-r--r--',
+          },
+          bytes: task.bytes,
+        });
+        task.state = 'completed';
+      } else if (req.op === 'upload.cancel') {
+        uploads.delete(task.id);
+        if (task.state !== 'completed') task.state = 'cancelled';
+      }
+    }
+    return { reply: { length: 0, upload: emit(task, true) } };
+  }
+
+  function resolvePath(
+    entries: Map<string, Item>,
+    path: typeof posix,
+    source: string,
+  ) {
+    const seen = new Set<string>();
+    let current = source;
+    while (entries.get(current)?.link) {
+      if (seen.has(current)) return null;
+      seen.add(current);
+      current = path.resolve(
+        path.dirname(current),
+        entries.get(current)!.link!.target,
+      );
+    }
+    return entries.has(current) ? current : null;
+  }
+  function errorOf(code: string, message: string) {
+    const status: Record<string, number> = {
+      node_offline: 503,
+      not_found: 404,
+      exists: 409,
+      io_error: 500,
+    };
+    return Object.assign(new Error(message), {
+      code,
+      status: status[code] || 400,
+    });
+  }
+  function availableName(
+    entries: Map<string, Item>,
+    path: typeof posix,
+    target: string,
+    directory = false,
+  ) {
+    const has = (candidate: string) =>
+      path === win32
+        ? [...entries.keys()].some(
+            (key) => key.toLowerCase() === candidate.toLowerCase(),
+          )
+        : entries.has(candidate);
+    const basename = path.basename(target);
+    const ext = directory ? '' : path.extname(basename);
+    const stem = ext ? basename.slice(0, -ext.length) : basename;
+    let candidate = target;
+    for (let index = 1; has(candidate); index++)
+      candidate = path.join(path.dirname(target), `${stem}_${index}${ext}`);
+    return candidate;
+  }
+  function directoryCall(
+    nodeID: string,
+    req: {
+      op: string;
+      action?: string;
+      keep_both?: boolean;
+      path?: string;
+      initial?: boolean;
+      resolve?: boolean;
+    },
+    manifest: {
+      path: string;
+      destination?: string;
+      recursive?: boolean;
+    }[] = [],
+  ) {
+    const node = nodes().find((n) => n.id === nodeID);
+    if (!node?.online) throw errorOf('node_offline', 'node offline');
+    const entries = tree(node);
+    const { path, home, absolute } = paths(node);
+    if (req.op === 'list') {
+      if (!req.path && !req.initial && node.info.os === 'windows') {
+        const root = path.parse(home).root;
+        return {
+          path: '',
+          records: [{ name: root, path: root, type: 'directory' }],
+        };
+      }
+      let full = absolute(
+        req.path || (req.initial ? home : path.parse(home).root),
+      );
+      if (req.resolve) {
+        const target = resolvePath(entries, path, full);
+        if (!target)
+          throw errorOf('not_found', 'link target missing or cyclic');
+        full = target;
+      }
+      const item = entries.get(full);
+      if (!item) throw errorOf('not_found', 'path not found');
+      if (item.entry.type !== 'directory')
+        throw errorOf('invalid_request', 'not a directory');
+      const hardCounts = new Map<string, number>();
+      for (const v of entries.values())
+        if (v.hardID)
+          hardCounts.set(v.hardID, 1 + (hardCounts.get(v.hardID) || 0));
+      const records: FileEntry[] = [];
+      for (const v of entries.values()) {
+        if (v.entry.path === full || path.dirname(v.entry.path) !== full)
+          continue;
+        const resolved = v.link
+          ? resolvePath(entries, path, v.entry.path)
+          : null;
+        const kind = resolved ? entries.get(resolved)!.entry.type : undefined;
+        records.push({
+          ...v.entry,
+          hidden:
+            v.entry.hidden ||
+            (node.info.os !== 'windows' && v.entry.name.startsWith('.')),
+          link_target_type:
+            kind === 'file' || kind === 'directory' ? kind : undefined,
+          link_error:
+            v.link && !resolved ? 'link target missing or cyclic' : undefined,
+          link_kind:
+            v.hardID && hardCounts.get(v.hardID)! > 1
+              ? 'hard'
+              : v.entry.link_kind,
+        });
+      }
+      return { path: full, records };
+    }
+    if (req.op !== 'batch')
+      throw errorOf('invalid_request', 'unknown directory request');
+    const records = manifest.map((row) => {
+      const full = absolute(row.path),
+        item = entries.get(full);
+      const result = { path: row.path, destination: row.destination };
+      try {
+        if (!row.path) throw errorOf('invalid_request', 'path is required');
+        if (req.action === 'stat') return { ...result, type: item?.entry.type };
+        if (req.action === 'mkdir') {
+          if (item?.entry.type === 'directory') return result;
+          if (item) throw errorOf('exists', 'destination exists');
+          if (entries.get(path.dirname(full))?.entry.type !== 'directory')
+            throw errorOf('not_found', 'parent directory missing');
+          entries.set(full, {
+            entry: {
+              name: path.basename(full),
+              path: full,
+              type: 'directory',
+              mtime: new Date().toISOString(),
+            },
+            bytes: Buffer.alloc(0),
+          });
+          return result;
+        }
+        if (!item) throw errorOf('not_found', 'path not found');
+        const contents = [...entries].filter(
+          ([key]) => key === full || key.startsWith(full + path.sep),
+        );
+        if (req.action === 'remove') {
+          if (contents.length > 1 && !row.recursive)
+            throw errorOf('io_error', 'directory not empty');
+          for (const [key] of contents) entries.delete(key);
+          return result;
+        }
+        if (
+          (req.action !== 'copy' && req.action !== 'rename') ||
+          !row.destination
+        )
+          throw errorOf(
+            'invalid_request',
+            'invalid batch action or destination',
+          );
+        let destination = absolute(row.destination);
+        if (req.action === 'copy' && req.keep_both)
+          destination = availableName(
+            entries,
+            path,
+            destination,
+            item.entry.type === 'directory',
+          );
+        if (entries.has(destination))
+          throw errorOf('exists', 'destination exists');
+        if (destination.startsWith(full + path.sep))
+          throw errorOf('invalid_request', 'destination inside source');
+        if (entries.get(path.dirname(destination))?.entry.type !== 'directory')
+          throw errorOf('not_found', 'parent directory missing');
+        for (const [key, value] of contents) {
+          const to = destination + key.slice(full.length);
+          if (req.action === 'rename') entries.delete(key);
+          entries.set(to, {
+            ...value,
+            entry: { ...value.entry, path: to, name: path.basename(to) },
+            bytes: Buffer.from(value.bytes),
+            hardID: req.action === 'rename' ? value.hardID : undefined,
+          });
+        }
+        return { ...result, destination };
+      } catch (err) {
+        return {
+          ...result,
+          failure: {
+            code: (err as { code: string }).code,
+            error: (err as Error).message,
+          },
+        };
+      }
+    });
+    return { records };
+  }
+  function metadataCall(
+    nodeID: string,
+    req: {
+      op: string;
+      path?: string;
+      destination?: string;
+      target?: string;
+      hard?: boolean;
+      recursive?: boolean;
+      permissions?: { mode?: number; user?: string; group?: string };
+    },
+  ) {
+    const n = nodes().find((n) => n.id === nodeID);
+    if (!n?.online) throw errorOf('node_offline', 'node offline');
+    if (!req.path) throw errorOf('invalid_request', 'path is required');
+    const { path, absolute } = paths(n),
+      entries = tree(n),
+      full = absolute(req.path),
+      item = entries.get(full);
+    if (req.op === 'permissions.get' || req.op === 'permissions.set') {
+      if (!item) throw errorOf('not_found', 'path not found');
+      const directory = item.entry.type === 'directory';
+      const editable = n.info.os !== 'windows' && item.entry.type !== 'symlink';
+      if (n.info.os === 'windows' && req.op === 'permissions.get') {
+        const administrator = {
+          id: 'S-1-5-32-544',
+          name: 'BUILTIN\\Administrators',
+        };
+        return {
+          user: administrator,
+          group: administrator,
+          rules: [
+            { principal: administrator, type: 0, mask: 0x1f01ff, flags: 0x10 },
+            {
+              principal: { id: 'S-1-5-18', name: 'NT AUTHORITY\\SYSTEM' },
+              type: 0,
+              mask: 0x1f01ff,
+              flags: 0x10,
+            },
+          ],
+          directory,
+          editable,
+        };
+      }
+      const user = {
+        id: String(item.entry.uid ?? 0),
+        name: item.entry.owner ?? 'root',
+      };
+      const group = {
+        id: String(item.entry.gid ?? 0),
+        name: item.entry.group ?? 'root',
+      };
+      const users = [
+        { id: '0', name: 'root' },
+        { id: '65534', name: 'nobody' },
+      ];
+      const groups = [
+        { id: '0', name: 'root' },
+        { id: '65534', name: 'nogroup' },
+      ];
+      if (req.op === 'permissions.get')
+        return {
+          user,
+          group,
+          users,
+          groups,
+          directory,
+          editable,
+          mode: parseMode(item.entry.mode ?? '') ?? 0o644,
+        };
+      if (!editable) throw errorOf('unsupported', 'Permissions are read-only');
+      const edit = req.permissions;
+      if (
+        !edit ||
+        (edit.mode !== undefined &&
+          (edit.mode < 0 ||
+            edit.mode > 0o7777 ||
+            !Number.isInteger(edit.mode))) ||
+        (req.recursive && (!directory || edit.mode === undefined))
+      )
+        throw errorOf('invalid_request', 'Invalid permission changes');
+      function lookup(value: string | undefined, accounts: typeof users) {
+        if (!value) return;
+        const account = accounts.find(
+          ({ id, name }) => id === value || name === value,
+        );
+        if (account) return account;
+        if (/^\d+$/.test(value) && Number(value) < 0xffffffff)
+          return { id: String(Number(value)), name: '' };
+        throw errorOf('invalid_request', `Unknown account ${value}`);
+      }
+      const newUser = lookup(edit.user, users);
+      const newGroup = lookup(edit.group, groups);
+      if (newUser) {
+        item.entry.uid = Number(newUser.id);
+        item.entry.owner = newUser.name;
+      }
+      if (newGroup) {
+        item.entry.gid = Number(newGroup.id);
+        item.entry.group = newGroup.name;
+      }
+      const mode = edit.mode;
+      if (mode !== undefined) {
+        item.entry.mode = (directory ? 'd' : '-') + formatMode(mode);
+        if (req.recursive) {
+          const prefix = full.endsWith(path.sep) ? full : full + path.sep;
+          for (const [key, child] of entries)
+            if (
+              key !== full &&
+              key.startsWith(prefix) &&
+              (child.entry.type === 'directory' || child.entry.type === 'file')
+            )
+              child.entry.mode =
+                (child.entry.type === 'directory' ? 'd' : '-') +
+                formatMode(mode);
+        }
+      }
+      return { path: full };
+    }
+    const parentExists = (target: string) =>
+      entries.get(path.dirname(target))?.entry.type === 'directory';
+    if (req.op === 'name.available')
+      return { path: availableName(entries, path, full) };
+    if (req.op === 'stat' || req.op === 'resolve') {
+      const key =
+        req.op === 'resolve' ? resolvePath(entries, path, full) : full;
+      const found = key ? entries.get(key) : undefined;
+      if (!found) throw errorOf('not_found', 'path not found');
+      if (req.op === 'stat')
+        return {
+          ...found.entry,
+          hidden:
+            found.entry.hidden ||
+            (n.info.os !== 'windows' && found.entry.name.startsWith('.')),
+        };
+      return found.entry;
+    }
+    if (req.op === 'create' || req.op === 'mkdir') {
+      if (item) throw errorOf('exists', 'destination exists');
+      if (!parentExists(full))
+        throw errorOf('not_found', 'parent directory missing');
+      const directory = req.op === 'mkdir';
+      entries.set(full, {
+        entry: {
+          name: path.basename(full),
+          path: full,
+          type: directory ? 'directory' : 'file',
+          size: directory ? undefined : 0,
+          mode: directory ? 'drwxr-xr-x' : '-rw-r--r--',
+          mtime: new Date().toISOString(),
+        },
+        bytes: Buffer.alloc(0),
+      });
+      return { path: full };
+    }
+    if (['rename', 'copy', 'remove'].includes(req.op)) {
+      const outcome = directoryCall(nodeID, { op: 'batch', action: req.op }, [
+        { path: full, destination: req.destination, recursive: req.recursive },
+      ]).records[0];
+      if ('failure' in outcome && outcome.failure)
+        throw errorOf(outcome.failure.code, outcome.failure.error);
+      return req.op === 'remove' ? { ok: true } : { path: req.destination };
+    }
+    const hard =
+      !!item?.hardID &&
+      [...entries.values()].filter((v) => v.hardID === item.hardID).length > 1;
+    if (req.op === 'link.get') {
+      if (!item) throw errorOf('not_found', 'path not found');
+      return {
+        path: full,
+        name: path.basename(full),
+        target: item.link?.target || '',
+        kind: item.link?.kind || (hard ? 'hard' : ''),
+        hard,
+      };
+    }
+    if (req.op !== 'link.edit' && req.op !== 'link.create')
+      throw errorOf('invalid_request', 'unknown file operation');
+    const editing = req.op === 'link.edit',
+      destination = absolute(req.destination || full);
+    if (editing && !item?.link && !hard)
+      throw errorOf('invalid_request', 'path is not a link');
+    if ((!editing || destination !== full) && entries.has(destination))
+      throw errorOf('exists', 'destination exists');
+    if (!parentExists(destination))
+      throw errorOf('not_found', 'parent not found');
+    const target = req.target || (req.hard && hard ? full : '');
+    if (!target) throw errorOf('invalid_request', 'target path is required');
+    const kind =
+      n.info.os === 'windows' && destination.toLowerCase().endsWith('.lnk')
+        ? 'shortcut'
+        : 'symlink';
+    let created: Item;
+    if (req.hard) {
+      const key = resolvePath(
+        entries,
+        path,
+        path.resolve(path.dirname(destination), target),
+      );
+      const source = key ? entries.get(key) : undefined;
+      if (!source || source.entry.type !== 'file')
+        throw errorOf('invalid_request', 'hard links require a regular file');
+      source.hardID ||= id();
+      created = {
+        entry: {
+          ...source.entry,
+          name: path.basename(destination),
+          path: destination,
+        },
+        bytes: source.bytes,
+        hardID: source.hardID,
+      };
+    } else {
+      created = {
+        entry: {
+          name: path.basename(destination),
+          path: destination,
+          type: kind === 'shortcut' ? 'file' : 'symlink',
+          link_kind: kind,
+          mtime: new Date().toISOString(),
+        },
+        bytes: Buffer.alloc(0),
+        link: { target, kind },
+      };
+    }
+    if (editing) entries.delete(full);
+    entries.set(destination, created);
+    return { path: destination };
+  }
+  function forwardCall(
+    method: string,
+    nodeID: string,
+    target: string,
+    body: Record<string, unknown>,
+  ) {
+    const withStatus = (
+      mapping: typeof forwards extends Map<string, infer T> ? T : never,
+    ) => ({
+      ...mapping,
+      node_name: nodes().find((n) => n.id === mapping.node_id)?.name,
+      status: !nodes().find((n) => n.id === mapping.node_id)?.online
+        ? 'node_offline'
+        : mapping.target_port === 6661
+          ? 'target_error'
+          : 'ready',
+      error:
+        mapping.target_port === 6661 ? 'Mock: target connection refused' : '',
+    });
+    if (method === 'forwards.list') {
+      return [...forwards.values()]
+        .filter((f) => !nodeID || f.node_id === nodeID)
+        .map(withStatus);
+    }
+    if (method === 'forwards.get') {
+      const mapping = forwards.get(target);
+      if (!mapping || mapping.node_id !== nodeID)
+        throw mockError(404, 'mapping not found', 'not_found');
+      return withStatus(mapping);
+    }
+    if (method === 'forwards.remove') {
+      const mapping = forwards.get(target);
+      if (!mapping) throw mockError(404, 'mapping not found', 'not_found');
+      else {
+        forwards.delete(mapping.id);
+        publish({ topic: 'forwards', node_id: mapping.node_id }, mapping.id);
+        return { ok: true };
+      }
+    }
+    if (method === 'forwards.create' || method === 'forwards.update') {
+      const existing =
+        method === 'forwards.update' ? forwards.get(target) : undefined;
+      if (method === 'forwards.update' && !existing) {
+        throw mockError(404, 'mapping not found', 'not_found');
+      }
+      if (existing && body.node_id && body.node_id !== existing.node_id) {
+        throw mockError(400, 'cannot change forward node');
+      }
+      const node = nodes().find(
+        (n) => n.id === (existing ? existing.node_id : body.node_id),
+      );
+      if (!node || node.admission !== 'approved') {
+        throw mockError(409, 'node not approved');
+      }
+      if (
+        !['tcp', 'udp', 'tcp+udp'].includes(String(body.protocol)) ||
+        !/^.+:\d+$/.test(String(body.listen_addr)) ||
+        !body.target_host ||
+        !Number.isInteger(body.target_port) ||
+        Number(body.target_port) < 1 ||
+        Number(body.target_port) > 65535
+      ) {
+        throw mockError(400, 'invalid mapping');
+      }
+      if (
+        [...forwards.values()].some(
+          (f) =>
+            f.id !== existing?.id &&
+            f.protocol
+              .split('+')
+              .some((p) => String(body.protocol).split('+').includes(p)) &&
+            f.listen_addr === body.listen_addr,
+        )
+      ) {
+        throw mockError(
+          409,
+          'forward listen address already configured',
+          'forward_port_unavailable',
+        );
+      }
+      if (String(body.listen_addr).endsWith(':6660')) {
+        throw mockError(
+          409,
+          'Mock: address already in use',
+          'forward_port_unavailable',
+        );
+      }
+      const mapping = {
+        id: existing ? existing.id : id(),
+        node_id: node.id,
+        name: String(body.name || body.listen_addr).trim(),
+        protocol: String(body.protocol),
+        listen_addr: String(body.listen_addr),
+        target_host: String(body.target_host),
+        target_port: Number(body.target_port),
+        created_at: existing ? existing.created_at : new Date().toISOString(),
+      };
+      forwards.set(mapping.id, mapping);
+      publish({ topic: 'forwards', node_id: mapping.node_id }, mapping.id);
+      return withStatus(mapping);
+    }
+    throw mockError(405, 'method not allowed');
+  }
+
+  function textCall(
+    nodeID: string,
+    req: {
+      op: string;
+      path?: string;
+      text?: {
+        encoding?: string;
+        bom?: boolean;
+        version?: string;
+        overwrite?: boolean;
+      };
+    },
+    input: Buffer,
+  ) {
+    const node = transferNode(nodeID),
+      { absolute, path } = paths(node),
+      entries = tree(node);
+    if (req.op === 'text.create') {
+      const full = absolute(req.path || '');
+      if (req.text?.encoding !== 'utf-8')
+        throw mockError(422, 'Mock text saves support UTF-8', 'invalid_text');
+      const content = req.text.bom
+        ? Buffer.concat([Buffer.from([239, 187, 191]), input])
+        : input;
+      if (content.length > 2 << 20)
+        throw mockError(413, 'encoded text exceeds 2 MiB', 'too_large');
+      if (availableName(entries, path, full) !== full)
+        throw mockError(409, 'destination exists', 'exists');
+      metadataCall(nodeID, { op: 'create', path: full });
+      const file = entries.get(full)!;
+      file.bytes = content;
+      file.entry.size = content.length;
+      const text = {
+        path: full,
+        size: content.length,
+        encoding: 'utf-8',
+        bom: !!req.text.bom,
+        version: version(content),
+        readonly: false,
+        download_only: false,
+      };
+      return { reply: { length: 0, text }, data: Buffer.alloc(0) };
+    }
+    const resolved = resolvePath(entries, path, absolute(req.path || ''));
+    const item = resolved ? entries.get(resolved) : undefined;
+    if (!item) throw mockError(404, 'path not found', 'not_found');
+    if (item.entry.type !== 'file') throw mockError(400, 'not a regular file');
+    if (req.op === 'text.save') {
+      if ((item.entry.size || 0) > 2 << 20)
+        throw mockError(413, 'file is read only', 'too_large');
+      if (req.text?.encoding !== 'utf-8')
+        throw mockError(422, 'Mock text saves support UTF-8', 'invalid_text');
+      if (!req.text.overwrite && req.text.version !== version(bytes(item)))
+        throw mockError(409, 'file changed', 'version_conflict');
+      const content = req.text.bom
+        ? Buffer.concat([Buffer.from([239, 187, 191]), input])
+        : input;
+      if (content.length > 2 << 20)
+        throw mockError(413, 'encoded text exceeds 2 MiB', 'too_large');
+      for (const linked of entries.values())
+        if (linked === item || (item.hardID && linked.hardID === item.hardID)) {
+          linked.bytes = content;
+          linked.entry.size = content.length;
+          linked.entry.mtime = new Date().toISOString();
+        }
+    }
+    const size = item.entry.size || 0;
+    if (req.op === 'text.preview') {
+      const data = bytes(item).subarray(0, 10 << 20);
+      return { reply: { length: data.length, size }, data };
+    }
+    const download_only = size > 10 << 20;
+    const content = download_only ? Buffer.alloc(0) : bytes(item);
+    if (content.includes(0) || content.includes(255))
+      throw mockError(422, 'not valid text', 'invalid_text');
+    const bom = content.subarray(0, 3).equals(Buffer.from([239, 187, 191]));
+    const meta = {
+      path: resolved,
+      size,
+      encoding: 'utf-8',
+      bom,
+      version: download_only ? '' : version(content),
+      readonly: size > 2 << 20,
+      download_only,
+    };
+    const data =
+      req.op === 'text.read' ? content.subarray(bom ? 3 : 0) : Buffer.alloc(0);
+    return { reply: { length: data.length, text: meta }, data };
+  }
   return {
+    transferCall,
+    forwardCall,
+    textCall,
+    owns: (owner: string, session: string) =>
+      owners.get(owner)?.session === session,
+    downloadCall,
+    metadataCall,
+    directoryCall,
     publish,
-    open(socket: WebSocket, session?: string) {
+    publishFiles,
+    chinese: (owner: string) => owners.get(owner)?.chinese === true,
+    open(socket: WebSocket, session: string, chinese: boolean) {
       const owner = id();
       const subscriptions = new Set<string>();
-      owners.set(owner, { socket, session, subscriptions });
-      socket.on('message', (message) => {
-        let request: UpdateScope & { type: string };
+      const page = { socket, session, subscriptions, chinese };
+      owners.set(owner, page);
+      socket.on('message', (message, binary) => {
+        if (binary) return;
+        let request: UpdateScope & { type: string; language?: string };
         try {
           request = JSON.parse(message.toString());
         } catch {
           socket.close(1008, 'invalid request');
           return;
         }
-        if (request.type === 'subscribe') {
+        if (request.type === 'language') {
+          page.chinese = request.language === 'zh';
+        } else if (request.type === 'subscribe') {
           subscriptions.add(updateKey(request));
           socket.send(JSON.stringify({ ...request, type: 'subscribed' }));
         } else if (request.type === 'unsubscribe') {
@@ -284,6 +1138,7 @@ export function workspace(nodes: () => Node[]) {
       });
       socket.send(JSON.stringify({ type: 'session', id: owner }));
       socket.once('close', () => closeOwner(owner));
+      return owner;
     },
     removeNode(nodeID: string) {
       trees.delete(nodeID);
@@ -313,147 +1168,17 @@ export function workspace(nodes: () => Node[]) {
       req: IncomingMessage,
       res: ServerResponse,
       url: URL,
-      body: Record<string, unknown>,
-      raw: Buffer,
       session?: string,
     ): boolean {
+      const zh = chinese(req, url);
+      const problem = (
+        status: number,
+        error: string,
+        code = 'invalid_request',
+      ) => json(res, status, { error: localized(zh, error, code), code });
       const parts = url.pathname.slice(5).split('/'),
         method = req.method;
-      if (parts[0] === 'forwards') {
-        const withStatus = (
-          mapping: typeof forwards extends Map<string, infer T> ? T : never,
-        ) => ({
-          ...mapping,
-          node_name: nodes().find((n) => n.id === mapping.node_id)?.name,
-          status: !nodes().find((n) => n.id === mapping.node_id)?.online
-            ? 'node_offline'
-            : mapping.target_port === 6661
-              ? 'target_error'
-              : 'ready',
-          error:
-            mapping.target_port === 6661
-              ? 'Mock: target connection refused'
-              : '',
-        });
-        if (method === 'GET') {
-          json(
-            res,
-            200,
-            [...forwards.values()]
-              .filter(
-                (f) =>
-                  !url.searchParams.has('node_id') ||
-                  f.node_id === url.searchParams.get('node_id'),
-              )
-              .map(withStatus),
-          );
-          return true;
-        }
-        if (method === 'DELETE') {
-          const mapping = forwards.get(parts[1]);
-          if (!mapping) problem(res, 404, 'mapping not found', 'not_found');
-          else {
-            forwards.delete(mapping.id);
-            publish(
-              { topic: 'forwards', node_id: mapping.node_id },
-              mapping.id,
-            );
-            json(res, 200, { ok: true });
-          }
-          return true;
-        }
-        if (method === 'POST' || method === 'PUT') {
-          const existing =
-            method === 'PUT' ? forwards.get(parts[1]) : undefined;
-          if (method === 'PUT' && !existing) {
-            problem(res, 404, 'mapping not found', 'not_found');
-            return true;
-          }
-          if (existing && body.node_id && body.node_id !== existing.node_id) {
-            problem(res, 400, 'cannot change forward node');
-            return true;
-          }
-          const node = nodes().find(
-            (n) => n.id === (existing ? existing.node_id : body.node_id),
-          );
-          if (!node || node.admission !== 'approved') {
-            problem(res, 409, 'node not approved');
-            return true;
-          }
-          if (
-            !['tcp', 'udp', 'tcp+udp'].includes(String(body.protocol)) ||
-            !/^.+:\d+$/.test(String(body.listen_addr)) ||
-            !body.target_host ||
-            !Number.isInteger(body.target_port) ||
-            Number(body.target_port) < 1 ||
-            Number(body.target_port) > 65535
-          ) {
-            problem(res, 400, 'invalid mapping');
-            return true;
-          }
-          if (
-            [...forwards.values()].some(
-              (f) =>
-                f.id !== existing?.id &&
-                f.protocol
-                  .split('+')
-                  .some((p) => String(body.protocol).split('+').includes(p)) &&
-                f.listen_addr === body.listen_addr,
-            )
-          ) {
-            problem(
-              res,
-              409,
-              'forward listen address already configured',
-              'forward_port_unavailable',
-            );
-            return true;
-          }
-          if (String(body.listen_addr).endsWith(':6660')) {
-            problem(
-              res,
-              409,
-              'Mock: address already in use',
-              'forward_port_unavailable',
-            );
-            return true;
-          }
-          const mapping = {
-            id: existing ? existing.id : id(),
-            node_id: node.id,
-            name: String(body.name || body.listen_addr).trim(),
-            protocol: String(body.protocol),
-            listen_addr: String(body.listen_addr),
-            target_host: String(body.target_host),
-            target_port: Number(body.target_port),
-            created_at: existing
-              ? existing.created_at
-              : new Date().toISOString(),
-          };
-          forwards.set(mapping.id, mapping);
-          publish({ topic: 'forwards', node_id: mapping.node_id }, mapping.id);
-          json(res, existing ? 200 : 201, withStatus(mapping));
-          return true;
-        }
-        problem(res, 405, 'method not allowed');
-        return true;
-      }
-      const nodeRoute =
-        parts[0] === 'nodes' &&
-        [
-          'files',
-          'directories',
-          'file',
-          'stat',
-          'resolve',
-          'links',
-          'text',
-          'preview',
-          'uploads',
-          'downloads',
-        ].includes(parts[2]);
-      if (!nodeRoute && !['uploads', 'downloads'].includes(parts[0]))
-        return false;
+      const nodeRoute = parts[0] === 'nodes' && parts[2] === 'preview';
       const owner = String(
           req.headers['x-probex-file-session'] ||
             url.searchParams.get('file_session') ||
@@ -461,553 +1186,97 @@ export function workspace(nodes: () => Node[]) {
         ),
         identity = owners.get(owner);
       if (!identity || identity.session !== session) {
-        problem(res, 403, 'file session required', 'owner_required');
+        problem(403, 'file session required', 'owner_required');
         return true;
       }
       const node = nodeRoute
         ? nodes().find((n) => n.id === parts[1])
         : undefined;
       if (nodeRoute && (!node || !node.online)) {
-        problem(res, 409, 'node offline', 'node_unavailable');
+        problem(409, 'node offline', 'node_unavailable');
         return true;
       }
       if (!nodeRoute) {
-        const upload = parts[0] === 'uploads',
-          list = upload ? uploads : downloads,
-          task = list.get(parts[1]);
-        if (!task || task.owner !== owner) {
-          problem(res, 404, 'transfer not found', 'not_found');
+        const task = downloads.get(parts[1]);
+        if (
+          parts[0] !== 'downloads' ||
+          !task ||
+          task.owner !== owner ||
+          task.transport !== 'http'
+        ) {
+          problem(404, 'attachment not found', 'not_found');
           return true;
         }
-        if (method === 'DELETE') {
-          drop(task, upload, 'cancelled');
-          list.delete(task.id);
-          json(res, 200, { ok: true });
+        let item: Item;
+        try {
+          item = downloadItem(task);
+        } catch (error) {
+          const e = error as Error & { status: number; code: string };
+          problem(e.status, e.message, e.code);
           return true;
         }
+        const headers: Record<string, string | number> = {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': task.size,
+          'Accept-Ranges': 'bytes',
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "sandbox; default-src 'none'",
+          'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(item.entry.name)}`,
+        };
         if (method === 'HEAD') {
-          res.writeHead(200, {
-            'Upload-Offset': task.offset,
-            'Upload-Length': task.size,
-            'Upload-State': task.state,
-          });
+          res.writeHead(200, headers);
           res.end();
           return true;
         }
-        if (upload && method === 'PATCH') {
-          if (Number(req.headers['upload-offset']) !== task.offset) {
-            problem(res, 409, 'offset mismatch', 'offset_mismatch');
-            return true;
-          }
-          if (raw.length > 8 << 20 || task.offset + raw.length > task.size) {
-            problem(res, 413, 'upload too large');
-            return true;
-          }
-          task.bytes = Buffer.concat([task.bytes, raw]);
-          task.offset += raw.length;
-          setTimeout(() => {
-            if (uploads.has(task.id)) json(res, 200, emit(task, true));
-            else problem(res, 404, 'upload cancelled', 'not_found');
-          }, 150);
+        if (method !== 'GET') {
+          problem(405, 'method not allowed');
           return true;
         }
-        if (upload && method === 'POST' && parts[2] === 'commit') {
-          if (task.offset !== task.size) {
-            problem(res, 409, 'upload incomplete');
+        if (req.headers.range) {
+          const match = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range);
+          const start = Number(match?.[1]),
+            end = match?.[2]
+              ? Math.min(Number(match[2]), task.size - 1)
+              : task.size - 1;
+          if (!match || start > end) {
+            res.writeHead(416, { 'Content-Range': `bytes */${task.size}` });
+            res.end();
             return true;
           }
-          const n = nodes().find((n) => n.id === task.node_id)!,
-            entries = tree(n),
-            { path } = paths(n);
-          const existing = entries.get(task.path);
-          if (existing && (!task.overwrite || existing.entry.type !== 'file')) {
-            problem(res, 409, 'destination exists', 'exists');
-            return true;
-          }
-          entries.set(task.path, {
-            entry: {
-              name: path.basename(task.path),
-              path: task.path,
-              type: 'file',
-              size: task.size,
-              mtime: new Date().toISOString(),
-              mode: '-rw-r--r--',
-            },
-            bytes: task.bytes,
-          });
-          task.state = 'completed';
-          json(res, 200, emit(task, true));
+          headers['Content-Range'] = `bytes ${start}-${end}/${task.size}`;
+          headers['Content-Length'] = end - start + 1;
+          res.writeHead(206, headers);
+          res.end(bytes(item).subarray(start, end + 1));
           return true;
         }
-        if (
-          !upload &&
-          method === 'POST' &&
-          ['pause', 'resume'].includes(parts[2])
-        ) {
-          if (task.state === 'failed' || task.state === 'completed') {
-            problem(res, 409, 'download cannot resume');
-            return true;
-          }
-          clearTimeout(task.timer);
-          task.state =
-            parts[2] === 'pause'
-              ? 'paused'
-              : task.response
-                ? 'running'
-                : 'queued';
-          json(res, 200, emit(task, false));
-          if (task.state === 'running') stream(task);
+        if (task.response || !['queued', 'paused'].includes(task.state)) {
+          problem(409, 'download already claimed', 'transfer_ended');
           return true;
         }
-        if (!upload && method === 'GET') {
-          if (task.response || task.state !== 'queued') {
-            problem(res, 409, 'download already claimed');
-            return true;
-          }
-          task.response = res;
-          task.state = 'running';
-          res.writeHead(200, {
-            'Content-Type': 'application/octet-stream',
-            'Content-Length': task.size,
-            'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(posix.basename(task.path.replaceAll('\\', '/')))}`,
-          });
-          res.once('close', () => {
-            if (task.state !== 'completed')
-              drop(task, false, 'download connection lost; start again');
-          });
-          stream(task);
-          return true;
-        }
-        problem(res, 405, 'method not allowed');
-        return true;
-      }
-      const n = node!,
-        { path, absolute, home } = paths(n),
-        entries = tree(n),
-        operation = parts[2],
-        full = absolute(
-          operation === 'files' && method === 'GET'
-            ? url.searchParams.get('path') ||
-                (url.searchParams.get('initial') === 'true'
-                  ? home
-                  : path.parse(home).root)
-            : String(url.searchParams.get('path') ?? body.path ?? home),
-        ),
-        item = entries.get(full);
-      const resolve = (source: string): string | null => {
-        const seen = new Set<string>();
-        let current = source;
-        while (entries.get(current)?.link) {
-          if (seen.has(current)) return null;
-          seen.add(current);
-          current = path.resolve(
-            path.dirname(current),
-            entries.get(current)!.link!.target,
-          );
-        }
-        return entries.has(current) ? current : null;
-      };
-      if (operation === 'resolve' && method === 'GET') {
-        const resolved = resolve(full);
-        if (!resolved)
-          problem(res, 404, 'link target missing or cyclic', 'not_found');
-        else json(res, 200, entries.get(resolved)!.entry);
-        return true;
-      }
-      if (operation === 'links') {
-        const hard =
-          !!item?.hardID &&
-          [...entries.values()].filter((v) => v.hardID === item.hardID).length >
-            1;
-        if (method === 'GET' && item) {
-          json(res, 200, {
-            path: full,
-            name: path.basename(full),
-            target: item.link?.target || '',
-            kind: item.link?.kind || (hard ? 'hard' : ''),
-            hard,
-          });
-          return true;
-        }
-        if (method === 'POST' || method === 'PUT') {
-          const destination = absolute(String(body.destination || full));
-          if (method === 'PUT' && !item?.link && !hard) {
-            problem(res, 400, 'path is not a link');
-            return true;
-          }
-          if (
-            (method === 'POST' || destination !== full) &&
-            entries.has(destination)
-          ) {
-            problem(res, 409, 'destination exists', 'exists');
-            return true;
-          }
-          if (
-            entries.get(path.dirname(destination))?.entry.type !== 'directory'
-          ) {
-            problem(res, 404, 'parent not found', 'not_found');
-            return true;
-          }
-          const target = String(body.target || (body.hard && hard ? full : ''));
-          if (!target) {
-            problem(res, 400, 'target path is required');
-            return true;
-          }
-          const kind =
-            n.info.os === 'windows' &&
-            destination.toLowerCase().endsWith('.lnk')
-              ? 'shortcut'
-              : 'symlink';
-          let created: Item;
-          if (body.hard) {
-            const key = resolve(
-                path.resolve(path.dirname(destination), target),
-              ),
-              source = key ? entries.get(key) : undefined;
-            if (!source || source.entry.type !== 'file') {
-              problem(res, 400, 'hard links require a regular file');
-              return true;
-            }
-            source.hardID ||= id();
-            created = {
-              entry: {
-                ...source.entry,
-                name: path.basename(destination),
-                path: destination,
-              },
-              bytes: source.bytes,
-              hardID: source.hardID,
-            };
-          } else
-            created = {
-              entry: {
-                name: path.basename(destination),
-                path: destination,
-                type: kind === 'shortcut' ? 'file' : 'symlink',
-                link_kind: kind,
-                mtime: new Date().toISOString(),
-              },
-              bytes: Buffer.alloc(0),
-              link: {
-                target:
-                  kind === 'shortcut'
-                    ? path.resolve(path.dirname(destination), target)
-                    : target,
-                kind,
-              },
-            };
-          if (method === 'PUT') entries.delete(full);
-          entries.set(destination, created);
-          json(res, method === 'PUT' ? 200 : 201, { path: destination });
-          return true;
-        }
-        problem(
-          res,
-          item ? 405 : 404,
-          item ? 'method not allowed' : 'path not found',
-        );
-        return true;
-      }
-      if (
-        operation === 'files' &&
-        method === 'GET' &&
-        n.info.os === 'windows' &&
-        !url.searchParams.get('path') &&
-        url.searchParams.get('initial') !== 'true'
-      ) {
-        const root = path.parse(home).root;
-        json(res, 200, {
-          path: '',
-          entries: [{ name: root, path: root, type: 'directory' }],
-          next_cursor: '',
-          file_count: 0,
-          directory_count: 1,
+        task.response = res;
+        task.bytes = bytes(item);
+        if (task.state !== 'paused') task.state = 'running';
+        res.writeHead(200, headers);
+        res.flushHeaders();
+        res.once('close', () => {
+          if (task.state !== 'completed')
+            drop(task, false, 'download connection lost');
         });
+        stream(task);
         return true;
       }
-      if (operation === 'uploads' && method === 'POST') {
-        if (body.relative === 'mock-no-space.bin') {
-          problem(res, 507, 'Mock: no space left on device', 'no_space');
-          return true;
-        }
-        const destination = absolute(
-          path.join(String(body.directory), String(body.relative)),
-        );
-        const existing = entries.get(destination);
-        if (existing && existing.entry.type !== 'file') {
-          problem(
-            res,
-            415,
-            'upload target must be a regular file',
-            'unsupported',
-          );
-          return true;
-        }
-        if (existing && !body.overwrite) {
-          problem(res, 409, 'destination exists', 'exists');
-          return true;
-        }
-        if (
-          entries.get(path.dirname(destination))?.entry.type !== 'directory'
-        ) {
-          problem(res, 404, 'parent not found', 'not_found');
-          return true;
-        }
-        const task: Transfer = {
-          id: id(),
-          node_id: n.id,
-          owner,
-          path: destination,
-          size: Number(body.size),
-          offset: 0,
-          state: 'receiving',
-          bytes: Buffer.alloc(0),
-          overwrite: !!body.overwrite,
-        };
-        uploads.set(task.id, task);
-        json(res, 201, emit(task, true));
-        return true;
-      }
-      if (
-        (operation === 'files' || operation === 'directories') &&
-        method === 'POST' &&
-        !parts[3]
-      ) {
-        if (item) {
-          problem(res, 409, 'destination exists', 'exists');
-          return true;
-        }
-        if (entries.get(path.dirname(full))?.entry.type !== 'directory') {
-          problem(res, 404, 'parent not found', 'not_found');
-          return true;
-        }
-        entries.set(full, {
-          entry: {
-            name: path.basename(full),
-            path: full,
-            type: operation === 'directories' ? 'directory' : 'file',
-            size: operation === 'files' ? 0 : undefined,
-            mtime: new Date().toISOString(),
-            mode: operation === 'directories' ? 'drwxr-xr-x' : '-rw-r--r--',
-          },
-          bytes: Buffer.alloc(0),
-        });
-        json(res, 201, { path: full });
-        return true;
-      }
+      const { path, absolute } = paths(node!),
+        full = absolute(url.searchParams.get('path') || ''),
+        item = tree(node!).get(full);
       if (!item) {
-        problem(res, 404, 'path not found', 'not_found');
-        return true;
-      }
-      if (
-        operation === 'files' &&
-        ['rename', 'copy'].includes(parts[3]) &&
-        method === 'POST'
-      ) {
-        const destination = absolute(String(body.destination));
-        if (entries.has(destination)) {
-          problem(res, 409, 'destination exists', 'exists');
-          return true;
-        }
-        for (const [key, value] of [...entries])
-          if (key === full || key.startsWith(full + path.sep)) {
-            const to = destination + key.slice(full.length);
-            if (parts[3] === 'rename') entries.delete(key);
-            entries.set(to, {
-              entry: { ...value.entry, path: to, name: path.basename(to) },
-              bytes: Buffer.from(value.bytes),
-              link: value.link ? { ...value.link } : undefined,
-              hardID: parts[3] === 'rename' ? value.hardID : undefined,
-            });
-          }
-        json(res, parts[3] === 'copy' ? 201 : 200, { path: destination });
-        return true;
-      }
-      if (operation === 'file' && method === 'DELETE') {
-        for (const key of entries.keys())
-          if (key === full || key.startsWith(full + path.sep))
-            entries.delete(key);
-        json(res, 200, { ok: true });
-        return true;
-      }
-      if (operation === 'stat') {
-        json(res, 200, item.entry);
-        return true;
-      }
-      if (operation === 'files' && method === 'GET') {
-        if (item.entry.type !== 'directory') {
-          problem(res, 400, 'not a directory');
-          return true;
-        }
-        const hardCounts = new Map<string, number>();
-        for (const item of entries.values())
-          if (item.hardID)
-            hardCounts.set(item.hardID, (hardCounts.get(item.hardID) || 0) + 1);
-        let list = [...entries.values()]
-          .map((v): FileEntry => {
-            const target = v.link ? resolve(v.entry.path) : null;
-            const targetType = target
-              ? entries.get(target)!.entry.type
-              : undefined;
-            return {
-              ...v.entry,
-              link_target_type:
-                targetType === 'file' || targetType === 'directory'
-                  ? targetType
-                  : undefined,
-              link_error:
-                v.link && !target ? 'link target missing or cyclic' : undefined,
-              link_kind:
-                v.hardID && hardCounts.get(v.hardID)! > 1
-                  ? 'hard'
-                  : v.entry.link_kind,
-            };
-          })
-          .filter(
-            (e) =>
-              e.path !== full &&
-              path.dirname(e.path) === full &&
-              (url.searchParams.get('hidden') === 'true' ||
-                !e.name.startsWith('.')) &&
-              e.name
-                .toLowerCase()
-                .includes((url.searchParams.get('query') || '').toLowerCase()),
-          );
-        const sort = url.searchParams.get('sort') || 'name',
-          desc = url.searchParams.get('order') === 'desc';
-        const directory = (e: FileEntry) =>
-          e.type === 'directory' || e.link_target_type === 'directory';
-        const compare = (a: string | number, b: string | number) =>
-          a < b ? -1 : a > b ? 1 : 0;
-        const value = (e: FileEntry): string | number =>
-          sort === 'name'
-            ? e.name.toLowerCase()
-            : sort === 'size'
-              ? (e.size ?? 0)
-              : sort === 'mtime'
-                ? (e.mtime ?? '')
-                : sort === 'type'
-                  ? directory(e)
-                    ? 'directory'
-                    : e.type !== 'file'
-                      ? e.type
-                      : path.extname(e.name).toLowerCase()
-                  : sort === 'mode'
-                    ? (e.mode ?? '')
-                    : (e.owner ?? e.uid ?? '') + '/' + (e.group ?? e.gid ?? '');
-        list.sort((a, b) => {
-          if (directory(a) !== directory(b)) return directory(a) ? -1 : 1;
-          const c =
-            compare(value(a), value(b)) ||
-            compare(a.name.toLowerCase(), b.name.toLowerCase()) ||
-            compare(a.name, b.name);
-          return desc ? -c : c;
-        });
-        const file_count = list.filter((e) => !directory(e)).length,
-          directory_count = list.length - file_count;
-        const cursor = url.searchParams.get('cursor');
-        if (cursor)
-          list = list.slice(list.findIndex((e) => e.name === cursor) + 1);
-        const limit = Number(url.searchParams.get('limit') || 200),
-          next = list.length > limit ? list[limit - 1].name : '';
-        list = list.slice(0, limit);
-        const fields = new Set([
-          'name',
-          'path',
-          'type',
-          'link_kind',
-          'link_target_type',
-          'link_error',
-          ...(url.searchParams.get('fields') || '').split(','),
-        ]);
-        json(res, 200, {
-          path: full,
-          entries: list.map((e) =>
-            Object.fromEntries(
-              Object.entries(e).filter(([key]) => fields.has(key)),
-            ),
-          ),
-          next_cursor: next,
-          file_count,
-          directory_count,
-        });
+        problem(404, 'path not found', 'not_found');
         return true;
       }
       if (item.entry.type !== 'file') {
-        problem(res, 400, 'not a regular file');
+        problem(400, 'not a regular file');
         return true;
       }
-      if (operation === 'downloads' && method === 'POST') {
-        const task: Transfer = {
-          id: id(),
-          node_id: n.id,
-          owner,
-          path: full,
-          size: item.entry.size!,
-          offset: 0,
-          state: 'queued',
-          bytes: bytes(item),
-        };
-        downloads.set(task.id, task);
-        json(res, 201, emit(task, false));
-        return true;
-      }
-      if (operation === 'text') {
-        if (method === 'PUT') {
-          if (item.entry.size! > 2 << 20) {
-            problem(res, 413, 'file is read only', 'too_large');
-            return true;
-          }
-          if (body.encoding !== 'utf-8') {
-            problem(
-              res,
-              422,
-              'Mock saves UTF-8 only; validate GBK with a real Agent',
-              'invalid_text',
-            );
-            return true;
-          }
-          const content = Buffer.from(
-            (body.bom ? '\ufeff' : '') + String(body.text),
-          );
-          if (content.length > 2 << 20) {
-            problem(res, 413, 'encoded text exceeds 2 MiB', 'too_large');
-            return true;
-          }
-          if (!body.overwrite && body.version !== version(bytes(item))) {
-            problem(res, 409, 'file changed', 'version_conflict');
-            return true;
-          }
-          for (const shared of entries.values())
-            if (
-              shared === item ||
-              (item.hardID && shared.hardID === item.hardID)
-            ) {
-              shared.bytes = content;
-              shared.entry.size = content.length;
-              shared.entry.mtime = new Date().toISOString();
-            }
-        }
-        const download_only = item.entry.size! > 10 << 20,
-          content = download_only ? Buffer.alloc(0) : bytes(item),
-          bom = content.subarray(0, 3).equals(Buffer.from([239, 187, 191]));
-        if (content.includes(0) || content.includes(255)) {
-          problem(res, 422, 'not valid text', 'invalid_text');
-          return true;
-        }
-        json(res, 200, {
-          path: full,
-          size: item.entry.size,
-          text: content.subarray(bom ? 3 : 0).toString(),
-          encoding: 'utf-8',
-          bom,
-          version: download_only ? '' : version(content),
-          readonly: item.entry.size! > 2 << 20,
-          download_only,
-        });
-        return true;
-      }
-      if (operation === 'preview' || operation === 'file') {
+      {
         const mime =
           (
             {
@@ -1024,8 +1293,8 @@ export function workspace(nodes: () => Node[]) {
               '.pdf': 'application/pdf',
             } as Record<string, string>
           )[path.extname(full).toLowerCase()] || '';
-        if (operation === 'preview' && !mime) {
-          problem(res, 415, 'unsupported preview type');
+        if (!mime) {
+          problem(415, 'unsupported preview type');
           return true;
         }
         const content = bytes(item),
@@ -1040,7 +1309,8 @@ export function workspace(nodes: () => Node[]) {
           return true;
         }
         const headers: Record<string, string | number> = {
-          'Content-Type': mime || 'application/octet-stream',
+          'Content-Type': mime,
+          'Content-Disposition': 'inline',
           'Content-Length': Math.max(0, end - start + 1),
           'Accept-Ranges': 'bytes',
           'X-Content-Type-Options': 'nosniff',
@@ -1055,7 +1325,7 @@ export function workspace(nodes: () => Node[]) {
         );
         return true;
       }
-      problem(res, 405, 'method not allowed');
+      problem(405, 'method not allowed');
       return true;
     },
   };

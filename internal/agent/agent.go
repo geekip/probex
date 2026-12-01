@@ -9,15 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net/http"
+	"net"
 	"os"
 	"probex/internal/files"
 	"probex/internal/protocol"
 	"sync"
 	"time"
-
-	"github.com/coder/websocket"
-	"github.com/coder/websocket/wsjson"
 )
 
 type Config struct {
@@ -118,8 +115,7 @@ func Run(ctx context.Context, c Config) error {
 	if c.Server == "" || c.State == "" {
 		return fmt.Errorf("explicit --server and state path required")
 	}
-	endpoint, err := protocol.Endpoint(c.Server, true)
-	if err != nil {
+	if _, err := protocol.ParseNativeEndpoint(c.Server); err != nil {
 		return err
 	}
 	var assignedID, ca string
@@ -165,39 +161,41 @@ func Run(ctx context.Context, c Config) error {
 	if id.Enrolled {
 		c.EnrollmentToken = ""
 	}
-	client, err := protocol.HTTPClientWithCA([]byte(ca))
+	dial, err := protocol.NewNativeDialer(c.Server, []byte(ca))
 	if err != nil {
-		return fmt.Errorf("invalid CA certificate: %w", err)
+		return err
 	}
-
-	return run(ctx, c, id, endpoint, client, ca != "")
+	return run(ctx, c, id, dial, ca != "")
 }
 
 // RunLocal serves the built-in node on the server's private in-memory transport.
-func RunLocal(ctx context.Context, client *http.Client, name string) error {
-	return run(ctx, Config{Name: name}, identity{ID: protocol.LocalNodeID, Enrolled: true}, "ws://probexd.local/agent", client, false)
+func RunLocal(ctx context.Context, name string, dial func(context.Context, protocol.NativeHello) (net.Conn, error)) error {
+	return run(ctx, Config{Name: name}, identity{ID: protocol.LocalNodeID, Enrolled: true}, dial, false)
 }
 
-func run(ctx context.Context, c Config, id identity, endpoint string, client *http.Client, hasCA bool) error {
+type nativeDial func(context.Context, protocol.NativeHello) (net.Conn, error)
+
+func run(ctx context.Context, c Config, id identity, dial nativeDial, hasCA bool) error {
 	var err error
 	delay := time.Second
 	for {
 		var welcomed bool
 		if !id.Enrolled && id.Mode == "request" {
-			err = awaitApproval(ctx, c, &id, client)
+			err = awaitApproval(ctx, c, &id, dial)
 			if err == nil && ctx.Err() == nil {
 				delay = time.Second
 				continue
 			}
 		} else {
-			welcomed, err = connect(ctx, c, id, endpoint, client)
+			welcomed, err = connect(ctx, c, id, dial)
 		}
 		if ctx.Err() != nil {
 			return nil
 		}
 		var certificate *tls.CertificateVerificationError
 		var record tls.RecordHeaderError
-		if errors.As(err, &certificate) || errors.As(err, &record) || errors.Is(err, http.ErrSchemeMismatch) {
+		var alert *net.OpError
+		if errors.As(err, &certificate) || errors.As(err, &record) || errors.Is(err, protocol.ErrNativeALPN) || (errors.As(err, &alert) && alert.Op == "remote error") {
 			return connectionError(err, hasCA)
 		}
 		var permanent *permanentError
@@ -228,46 +226,43 @@ type session struct {
 	fileMu      sync.Mutex
 	fileService *files.Service
 	streams     map[string]context.CancelFunc
-	endpoint    string
-	client      *http.Client
 	identity    identity
 	ctx         context.Context
-	conn        *websocket.Conn
+	dial        nativeDial
+	conn        *protocol.NativeSession
 	commandBusy chan struct{}
 	wg          sync.WaitGroup
 	mu          sync.Mutex
 	terminals   map[string]*terminalSession
 }
 
-func (id identity) headers() http.Header {
-	header := make(http.Header)
-	if id.Key != "" {
-		header.Set("Authorization", "Bearer "+id.Key)
-		header.Set("X-Probex-ID", id.ID)
-	}
-	return header
-}
-
-func connect(parent context.Context, c Config, id identity, endpoint string, client *http.Client) (bool, error) {
-	dial, cancel := context.WithTimeout(parent, 10*time.Second)
-	header := id.headers()
-	if c.EnrollmentToken != "" {
-		header.Set("X-Enrollment-Token", c.EnrollmentToken)
-	}
-	conn, resp, err := websocket.Dial(dial, endpoint, &websocket.DialOptions{HTTPClient: client, HTTPHeader: header})
-	cancel()
+func connect(parent context.Context, c Config, id identity, dial nativeDial) (bool, error) {
+	info := Collect(parent)
+	setup, finish := context.WithTimeout(parent, 10*time.Second)
+	raw, err := dial(setup, protocol.NativeHello{Purpose: "agent", NodeID: id.ID, Name: c.Name, Key: id.Key, EnrollmentToken: c.EnrollmentToken, Info: &info})
 	if err != nil {
-		if resp != nil && resp.Body != nil && resp.StatusCode >= 300 {
-			defer resp.Body.Close()
-			return false, rejectedResponse(resp)
-		}
+		finish()
 		return false, err
 	}
+	conn := protocol.NewNativeSession(raw)
+	defer conn.Close()
+	var welcome protocol.Message
+	err = conn.ReadJSON(setup, &welcome)
+	finish()
+	if err != nil {
+		return false, err
+	}
+	if welcome.Type == "error" {
+		return false, nativeFailure(welcome)
+	}
+	if welcome.Type != "welcome" || welcome.Version != protocol.NativeWireVersion || welcome.ID != id.ID {
+		return false, &permanentError{fmt.Errorf("invalid server welcome for requested node")}
+	}
 	ctx, stop := context.WithCancel(parent)
-	s := &session{ctx: ctx, conn: conn, commandBusy: make(chan struct{}, 1), streams: map[string]context.CancelFunc{}, terminals: map[string]*terminalSession{}, endpoint: endpoint, client: client, identity: id}
+	s := &session{ctx: ctx, conn: conn, commandBusy: make(chan struct{}, 1), streams: map[string]context.CancelFunc{}, terminals: map[string]*terminalSession{}, dial: dial, identity: id}
 	defer func() {
 		stop()
-		conn.CloseNow()
+		conn.Close()
 		s.wg.Wait()
 		if s.fileService != nil {
 			if err := s.fileService.Close(); err != nil {
@@ -275,25 +270,6 @@ func connect(parent context.Context, c Config, id identity, endpoint string, cli
 			}
 		}
 	}()
-	conn.SetReadLimit(protocol.MaxMessage)
-	info := Collect(ctx)
-	if err := s.send(protocol.Message{Type: "hello", Version: protocol.WireVersion, Name: c.Name, Info: &info}); err != nil {
-		return false, err
-	}
-	var welcome protocol.Message
-	read, done := context.WithTimeout(ctx, 10*time.Second)
-	err = wsjson.Read(read, conn, &welcome)
-	done()
-	if err != nil {
-		if websocket.CloseStatus(err) == websocket.StatusPolicyViolation {
-			return false, &permanentError{fmt.Errorf("node registration rejected: %w", err)}
-		}
-		return false, err
-	}
-	if welcome.Type != "welcome" || welcome.Version != protocol.WireVersion {
-		return false, &permanentError{fmt.Errorf("unsupported welcome")}
-	}
-	s.identity.ID = welcome.ID
 	if !id.Enrolled {
 		id.Enrolled = true
 		if err := saveIdentity(c.State, id); err != nil {
@@ -301,6 +277,13 @@ func connect(parent context.Context, c Config, id identity, endpoint string, cli
 		}
 	}
 	log.Printf("connected as %s (%s)", c.Name, id.ID)
+	pong := make(chan struct{}, 1)
+	reportInterval := welcome.ReportInterval
+	if reportInterval < 5 || reportInterval > 3600 {
+		reportInterval = 30
+	}
+	intervals := make(chan int)
+	initialInterval := reportInterval
 	s.wg.Add(2)
 	go func() {
 		defer s.wg.Done()
@@ -312,7 +295,14 @@ func connect(parent context.Context, c Config, id identity, endpoint string, cli
 				return
 			case <-ticker.C:
 				ping, done := context.WithTimeout(ctx, 10*time.Second)
-				err := conn.Ping(ping)
+				err := conn.WriteJSON(ping, protocol.Message{Type: "ping"})
+				if err == nil {
+					select {
+					case <-pong:
+					case <-ping.Done():
+						err = ping.Err()
+					}
+				}
 				done()
 				if err != nil {
 					stop()
@@ -323,12 +313,14 @@ func connect(parent context.Context, c Config, id identity, endpoint string, cli
 	}()
 	go func() {
 		defer s.wg.Done()
-		ticker := time.NewTicker(30 * time.Second)
+		ticker := time.NewTicker(time.Duration(initialInterval) * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case interval := <-intervals:
+				ticker.Reset(time.Duration(interval) * time.Second)
 			case <-ticker.C:
 				info := Collect(ctx)
 				if err := s.send(protocol.Message{Type: "info", Info: &info}); err != nil {
@@ -340,11 +332,26 @@ func connect(parent context.Context, c Config, id identity, endpoint string, cli
 	}()
 	for {
 		var m protocol.Message
-		if err := wsjson.Read(ctx, conn, &m); err != nil {
-			if websocket.CloseStatus(err) == websocket.StatusPolicyViolation {
-				return true, &permanentError{fmt.Errorf("node deleted or access revoked; use --rejoin or a new join key to request admission again")}
-			}
+		if err := conn.ReadJSON(ctx, &m); err != nil {
 			return true, err
+		}
+		if m.Type == "revoked" {
+			return true, &permanentError{fmt.Errorf("node deleted or access revoked; use --rejoin or a new join key to request admission again")}
+		}
+		if m.Type == "pong" {
+			select {
+			case pong <- struct{}{}:
+			default:
+			}
+			if m.ReportInterval >= 5 && m.ReportInterval <= 3600 && m.ReportInterval != reportInterval {
+				select {
+				case intervals <- m.ReportInterval:
+					reportInterval = m.ReportInterval
+				case <-ctx.Done():
+					return true, ctx.Err()
+				}
+			}
+			continue
 		}
 		if m.Type == "stream_open" {
 			if err := s.startStream(m); err != nil {
@@ -370,7 +377,7 @@ func connect(parent context.Context, c Config, id identity, endpoint string, cli
 		if m.Type != "exec" {
 			return true, &permanentError{fmt.Errorf("unsupported server message %q", m.Type)}
 		}
-		if m.ID == "" || m.Command == "" || len(m.Command) > 16<<10 || m.TimeoutSeconds < 1 || m.TimeoutSeconds > 3600 {
+		if m.ID == "" || m.Command == "" || len(m.Command) > 16<<10 || m.TimeoutSeconds < 1 || m.TimeoutSeconds > protocol.MaxCommandTimeout {
 			return true, &permanentError{fmt.Errorf("invalid command")}
 		}
 		select {
@@ -385,5 +392,5 @@ func connect(parent context.Context, c Config, id identity, endpoint string, cli
 func (s *session) send(m protocol.Message) error {
 	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
 	defer cancel()
-	return wsjson.Write(ctx, s.conn, m)
+	return s.conn.WriteJSON(ctx, m)
 }

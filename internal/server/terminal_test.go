@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/coder/websocket/wsjson"
 )
 
 func TestInteractiveTerminal(t *testing.T) {
@@ -24,14 +23,14 @@ func TestInteractiveTerminal(t *testing.T) {
 	node := f.node()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	conn, _, err := websocket.Dial(ctx, strings.Replace(f.http.URL, "http://", "ws://", 1)+"/api/nodes/"+node.ID+"/terminal", &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + f.admin}, "Origin": []string{f.http.URL}}})
+	conn, _, err := websocket.Dial(ctx, strings.Replace(f.http.URL, "http://", "ws://", 1)+"/ws/terminal/"+node.ID, &websocket.DialOptions{HTTPHeader: f.browserHeaders(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.CloseNow()
 	write := func(m protocol.Message) {
 		t.Helper()
-		if err := wsjson.Write(ctx, conn, m); err != nil {
+		if err := writeTerminal(ctx, conn, m); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -40,7 +39,7 @@ func TestInteractiveTerminal(t *testing.T) {
 		t.Helper()
 		for !strings.Contains(output, text) {
 			var m protocol.Message
-			if err := wsjson.Read(ctx, conn, &m); err != nil {
+			if err := readTerminal(ctx, conn, &m); err != nil {
 				t.Fatalf("waiting for %q: %v; output=%q", text, err, output)
 			}
 			if m.Type == "term_exit" {
@@ -73,7 +72,7 @@ func TestInteractiveTerminal(t *testing.T) {
 	write(protocol.Message{Type: "input", Data: []byte("exit\n")})
 	for {
 		var m protocol.Message
-		if err := wsjson.Read(ctx, conn, &m); err != nil {
+		if err := readTerminal(ctx, conn, &m); err != nil {
 			t.Fatal(err)
 		}
 		if m.Type == "term_exit" {
@@ -84,7 +83,7 @@ func TestInteractiveTerminal(t *testing.T) {
 		}
 	}
 	var history []protocol.Command
-	f.request("GET", "/api/nodes/"+node.ID+"/commands", nil, 200, &history)
+	f.rpc("commands.history", node.ID, "", nil, 200, &history)
 	if len(history) != 1 || history[0].ID != parallel.ID {
 		t.Fatalf("bad terminal history: %+v", history)
 	}
@@ -101,16 +100,16 @@ func TestTerminalCloseAcknowledgedBeforeReload(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for range 2 {
-		conn, _, err := websocket.Dial(ctx, strings.Replace(f.http.URL, "http://", "ws://", 1)+"/api/nodes/"+node.ID+"/terminal", &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + f.admin}}})
+		conn, _, err := websocket.Dial(ctx, strings.Replace(f.http.URL, "http://", "ws://", 1)+"/ws/terminal/"+node.ID, &websocket.DialOptions{HTTPHeader: f.browserHeaders(t)})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := wsjson.Write(ctx, conn, protocol.Message{Type: "close"}); err != nil {
+		if err := writeTerminal(ctx, conn, protocol.Message{Type: "close"}); err != nil {
 			t.Fatal(err)
 		}
 		for {
 			var m protocol.Message
-			if err := wsjson.Read(ctx, conn, &m); err != nil {
+			if err := readTerminal(ctx, conn, &m); err != nil {
 				t.Fatal(err)
 			}
 			if m.Type == "term_exit" {
@@ -131,7 +130,7 @@ func TestTerminalDisconnectReleasesNode(t *testing.T) {
 	node := f.node()
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	conn, _, err := websocket.Dial(ctx, strings.Replace(f.http.URL, "http://", "ws://", 1)+"/api/nodes/"+node.ID+"/terminal", &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + f.admin}}})
+	conn, _, err := websocket.Dial(ctx, strings.Replace(f.http.URL, "http://", "ws://", 1)+"/ws/terminal/"+node.ID, &websocket.DialOptions{HTTPHeader: f.browserHeaders(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,11 +138,11 @@ func TestTerminalDisconnectReleasesNode(t *testing.T) {
 	// Reopening verifies release of the terminal slot without relying on persisted history.
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		next, response, err := websocket.Dial(ctx, strings.Replace(f.http.URL, "http://", "ws://", 1)+"/api/nodes/"+node.ID+"/terminal", &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + f.admin}}})
+		next, response, err := websocket.Dial(ctx, strings.Replace(f.http.URL, "http://", "ws://", 1)+"/ws/terminal/"+node.ID, &websocket.DialOptions{HTTPHeader: f.browserHeaders(t)})
 		if err == nil {
 			next.CloseNow()
 			var history []protocol.Command
-			f.request("GET", "/api/nodes/"+node.ID+"/commands", nil, 200, &history)
+			f.rpc("commands.history", node.ID, "", nil, 200, &history)
 			if len(history) != 0 {
 				t.Fatal("terminal was persisted", history)
 			}
@@ -163,12 +162,12 @@ func TestTerminalRejectsCrossOriginAndClosesOnLogout(t *testing.T) {
 	node := f.node()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	endpoint := strings.Replace(f.http.URL, "http://", "ws://", 1) + "/api/nodes/" + node.ID + "/terminal"
+	endpoint := strings.Replace(f.http.URL, "http://", "ws://", 1) + "/ws/terminal/" + node.ID
 	_, response, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + f.admin}, "Origin": []string{"https://evil.example"}}})
 	if err == nil || response == nil || response.StatusCode != 403 {
 		t.Fatal("cross-origin terminal accepted")
 	}
-	response, err = http.Post(f.http.URL+"/api/login", "application/json", bytes.NewBufferString(`{"token":"`+f.admin+`"}`))
+	response, err = http.Post(f.http.URL+"/api/login", "application/json", bytes.NewBufferString(`{"password":"`+f.admin+`"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,7 +197,7 @@ func TestTerminalRejectsCrossOriginAndClosesOnLogout(t *testing.T) {
 	}
 	for {
 		var message protocol.Message
-		if err := wsjson.Read(ctx, conn, &message); err != nil {
+		if err := readTerminal(ctx, conn, &message); err != nil {
 			if ctx.Err() != nil {
 				t.Fatal("terminal stayed open after logout")
 			}
@@ -213,13 +212,13 @@ func TestUnresponsiveBrowserTerminalIsClosed(t *testing.T) {
 	node := f.node()
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
-	conn, _, err := websocket.Dial(ctx, strings.Replace(f.http.URL, "http://", "ws://", 1)+"/api/nodes/"+node.ID+"/terminal", &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + f.admin}}})
+	conn, _, err := websocket.Dial(ctx, strings.Replace(f.http.URL, "http://", "ws://", 1)+"/ws/terminal/"+node.ID, &websocket.DialOptions{HTTPHeader: f.browserHeaders(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.CloseNow()
 	file := filepath.Join(t.TempDir(), "shell.pid")
-	if err := wsjson.Write(ctx, conn, protocol.Message{Type: "input", Data: []byte("echo $$ > " + file + "\n")}); err != nil {
+	if err := writeTerminal(ctx, conn, protocol.Message{Type: "input", Data: []byte("echo $$ > " + file + "\n")}); err != nil {
 		t.Fatal(err)
 	}
 	var pid int
@@ -245,7 +244,7 @@ func TestUnresponsiveBrowserTerminalIsClosed(t *testing.T) {
 				t.Fatal("browser failure disconnected the agent")
 			}
 			var history []protocol.Command
-			f.request("GET", "/api/nodes/"+node.ID+"/commands", nil, 200, &history)
+			f.rpc("commands.history", node.ID, "", nil, 200, &history)
 			if len(history) != 0 {
 				t.Fatal("terminal persisted history", history)
 			}
@@ -264,13 +263,13 @@ func TestActiveTerminalStopsOnRevocationAndAgentDisconnect(t *testing.T) {
 			node := f.node()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			conn, _, err := websocket.Dial(ctx, strings.Replace(f.http.URL, "http://", "ws://", 1)+"/api/nodes/"+node.ID+"/terminal", &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + f.admin}}})
+			conn, _, err := websocket.Dial(ctx, strings.Replace(f.http.URL, "http://", "ws://", 1)+"/ws/terminal/"+node.ID, &websocket.DialOptions{HTTPHeader: f.browserHeaders(t)})
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer conn.CloseNow()
 			file := filepath.Join(t.TempDir(), "shell.pid")
-			if err := wsjson.Write(ctx, conn, protocol.Message{Type: "input", Data: []byte("echo $$ > " + file + "\n")}); err != nil {
+			if err := writeTerminal(ctx, conn, protocol.Message{Type: "input", Data: []byte("echo $$ > " + file + "\n")}); err != nil {
 				t.Fatal(err)
 			}
 			var pid int
@@ -289,7 +288,7 @@ func TestActiveTerminalStopsOnRevocationAndAgentDisconnect(t *testing.T) {
 				t.Fatal("terminal shell never started")
 			}
 			if mode == "revocation" {
-				f.request("DELETE", "/api/nodes/"+node.ID, nil, 200, nil)
+				f.rpc("nodes.remove", node.ID, "", nil, 200, nil)
 				select {
 				case err := <-f.done:
 					if err == nil {
@@ -305,7 +304,7 @@ func TestActiveTerminalStopsOnRevocationAndAgentDisconnect(t *testing.T) {
 			}
 			for {
 				var m protocol.Message
-				if err := wsjson.Read(ctx, conn, &m); err != nil {
+				if err := readTerminal(ctx, conn, &m); err != nil {
 					if ctx.Err() != nil {
 						t.Fatal("browser terminal not disconnected")
 					}
@@ -330,24 +329,24 @@ func TestEightIndependentTerminalsWithoutDirectoryTelemetry(t *testing.T) {
 	node := f.node()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	endpoint := strings.Replace(f.http.URL, "http://", "ws://", 1) + "/api/nodes/" + node.ID + "/terminal"
+	endpoint := strings.Replace(f.http.URL, "http://", "ws://", 1) + "/ws/terminal/" + node.ID
 	// Separate logins still share the node's eight-shell budget.
 	var connections []*websocket.Conn
 	for i := 0; i < protocol.MaxTerminals; i++ {
-		login, err := http.Post(f.http.URL+"/api/login", "application/json", strings.NewReader(`{"token":"`+f.admin+`"}`))
+		login, err := http.Post(f.http.URL+"/api/login", "application/json", strings.NewReader(`{"password":"`+f.admin+`"}`))
 		if err != nil {
 			t.Fatal(err)
 		}
 		login.Body.Close()
 		cookie := login.Cookies()[0]
-		conn, _, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{HTTPHeader: http.Header{"Cookie": []string{cookie.Name + "=" + cookie.Value}}})
+		conn, _, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{HTTPHeader: http.Header{"Cookie": {cookie.Name + "=" + cookie.Value}, "Origin": {f.http.URL}}})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer conn.CloseNow()
 		connections = append(connections, conn)
 	}
-	extra, response, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + f.admin}}})
+	extra, response, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{HTTPHeader: f.browserHeaders(t)})
 	if err == nil {
 		extra.CloseNow()
 		t.Fatal("ninth shell accepted")
@@ -360,17 +359,17 @@ func TestEightIndependentTerminalsWithoutDirectoryTelemetry(t *testing.T) {
 		if err := os.Mkdir(directory, 0700); err != nil {
 			t.Fatal(err)
 		}
-		if err := wsjson.Write(ctx, conn, protocol.Message{Type: "resize", Cols: 90 + i, Rows: 30 + i}); err != nil {
+		if err := writeTerminal(ctx, conn, protocol.Message{Type: "resize", Cols: 90 + i, Rows: 30 + i}); err != nil {
 			t.Fatal(err)
 		}
 		command := "cd '" + directory + "'; export PROBEX_SESSION=" + strconv.Itoa(i) + "; stty size; printf '\\137PWD\\137%s\\n' \"$PWD\"; printf '\\033]9;9;/pass-through\\007'; printf '\\137SESSION\\137%s\\n' \"$PROBEX_SESSION\"\n"
-		if err := wsjson.Write(ctx, conn, protocol.Message{Type: "input", Data: []byte(command)}); err != nil {
+		if err := writeTerminal(ctx, conn, protocol.Message{Type: "input", Data: []byte(command)}); err != nil {
 			t.Fatal(err)
 		}
 		output := ""
 		for !strings.Contains(output, "\x1b]9;9;/pass-through\x07") || !strings.Contains(output, "_PWD_"+directory) || !strings.Contains(output, strconv.Itoa(30+i)+" "+strconv.Itoa(90+i)) || !strings.Contains(output, "_SESSION_"+strconv.Itoa(i)) {
 			var m protocol.Message
-			if err := wsjson.Read(ctx, conn, &m); err != nil {
+			if err := readTerminal(ctx, conn, &m); err != nil {
 				t.Fatalf("shell %d output=%q: %v", i, output, err)
 			}
 			if m.Type == "term_cwd" {
@@ -383,49 +382,49 @@ func TestEightIndependentTerminalsWithoutDirectoryTelemetry(t *testing.T) {
 	if parallel.Status != "succeeded" || string(parallel.Stdout) != "parallel-eight-shells" {
 		t.Fatal(parallel)
 	}
-	if err := wsjson.Write(ctx, connections[0], protocol.Message{Type: "close"}); err != nil {
+	if err := writeTerminal(ctx, connections[0], protocol.Message{Type: "close"}); err != nil {
 		t.Fatal(err)
 	}
 	for {
 		var m protocol.Message
-		if err := wsjson.Read(ctx, connections[0], &m); err != nil {
+		if err := readTerminal(ctx, connections[0], &m); err != nil {
 			t.Fatal(err)
 		}
 		if m.Type == "term_exit" {
 			break
 		}
 	}
-	fresh, _, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + f.admin}}})
+	fresh, _, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{HTTPHeader: f.browserHeaders(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer fresh.CloseNow()
-	if err := wsjson.Write(ctx, fresh, protocol.Message{Type: "input", Data: []byte("printf '\\137FRESH\\137%s\\n' \"${PROBEX_SESSION-unset}\"\n")}); err != nil {
+	if err := writeTerminal(ctx, fresh, protocol.Message{Type: "input", Data: []byte("printf '\\137FRESH\\137%s\\n' \"${PROBEX_SESSION-unset}\"\n")}); err != nil {
 		t.Fatal(err)
 	}
 	output := ""
 	for !strings.Contains(output, "_FRESH_unset") {
 		var m protocol.Message
-		if err := wsjson.Read(ctx, fresh, &m); err != nil {
+		if err := readTerminal(ctx, fresh, &m); err != nil {
 			t.Fatal(err)
 		}
 		output += string(m.Data)
 	}
 	for i, conn := range connections[1:] {
-		if err := wsjson.Write(ctx, conn, protocol.Message{Type: "input", Data: []byte("printf '\\137KEPT\\137%s\\n' \"$PROBEX_SESSION\"\n")}); err != nil {
+		if err := writeTerminal(ctx, conn, protocol.Message{Type: "input", Data: []byte("printf '\\137KEPT\\137%s\\n' \"$PROBEX_SESSION\"\n")}); err != nil {
 			t.Fatal(err)
 		}
 		output := ""
 		for !strings.Contains(output, "_KEPT_"+strconv.Itoa(i+1)) {
 			var m protocol.Message
-			if err := wsjson.Read(ctx, conn, &m); err != nil {
+			if err := readTerminal(ctx, conn, &m); err != nil {
 				t.Fatal(err)
 			}
 			output += string(m.Data)
 		}
 	}
 	var history []protocol.Command
-	f.request("GET", "/api/nodes/"+node.ID+"/commands", nil, 200, &history)
+	f.rpc("commands.history", node.ID, "", nil, 200, &history)
 	if len(history) != 1 || history[0].ID != parallel.ID {
 		t.Fatal("terminal history persisted", history)
 	}
@@ -437,18 +436,18 @@ func TestTerminalDrainsLargeOutputBeforeExit(t *testing.T) {
 	node := f.node()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	conn, _, err := websocket.Dial(ctx, strings.Replace(f.http.URL, "http://", "ws://", 1)+"/api/nodes/"+node.ID+"/terminal", &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + f.admin}}})
+	conn, _, err := websocket.Dial(ctx, strings.Replace(f.http.URL, "http://", "ws://", 1)+"/ws/terminal/"+node.ID, &websocket.DialOptions{HTTPHeader: f.browserHeaders(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.CloseNow()
-	if err := wsjson.Write(ctx, conn, protocol.Message{Type: "input", Data: []byte("stty -echo; head -c 2097152 /dev/zero | tr '\\000' X; printf '\\137TAIL\\137'; exit\n")}); err != nil {
+	if err := writeTerminal(ctx, conn, protocol.Message{Type: "input", Data: []byte("stty -echo; head -c 2097152 /dev/zero | tr '\\000' X; printf '\\137TAIL\\137'; exit\n")}); err != nil {
 		t.Fatal(err)
 	}
 	var output bytes.Buffer
 	for {
 		var m protocol.Message
-		if err := wsjson.Read(ctx, conn, &m); err != nil {
+		if err := readTerminal(ctx, conn, &m); err != nil {
 			t.Fatal(err)
 		}
 		output.Write(m.Data)
@@ -470,7 +469,7 @@ func TestTerminalReclaimsForegroundAndBackgroundJobs(t *testing.T) {
 			node := f.node()
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			conn, _, err := websocket.Dial(ctx, strings.Replace(f.http.URL, "http://", "ws://", 1)+"/api/nodes/"+node.ID+"/terminal", &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + f.admin}}})
+			conn, _, err := websocket.Dial(ctx, strings.Replace(f.http.URL, "http://", "ws://", 1)+"/ws/terminal/"+node.ID, &websocket.DialOptions{HTTPHeader: f.browserHeaders(t)})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -478,7 +477,7 @@ func TestTerminalReclaimsForegroundAndBackgroundJobs(t *testing.T) {
 			dir := t.TempDir()
 			bg, fg := filepath.Join(dir, "background.pid"), filepath.Join(dir, "foreground.pid")
 			command := "sleep 60 & echo $! > '" + bg + "'; /bin/sh -c 'echo $$ > \"" + fg + "\"; exec sleep 60'\n"
-			if err := wsjson.Write(ctx, conn, protocol.Message{Type: "input", Data: []byte(command)}); err != nil {
+			if err := writeTerminal(ctx, conn, protocol.Message{Type: "input", Data: []byte(command)}); err != nil {
 				t.Fatal(err)
 			}
 			var pids []int
@@ -502,11 +501,11 @@ func TestTerminalReclaimsForegroundAndBackgroundJobs(t *testing.T) {
 			}
 			switch action {
 			case "close":
-				if err := wsjson.Write(ctx, conn, protocol.Message{Type: "close"}); err != nil {
+				if err := writeTerminal(ctx, conn, protocol.Message{Type: "close"}); err != nil {
 					t.Fatal(err)
 				}
 			case "revoke":
-				f.request("DELETE", "/api/nodes/"+node.ID, nil, 200, nil)
+				f.rpc("nodes.remove", node.ID, "", nil, 200, nil)
 				select {
 				case err := <-f.done:
 					if err == nil {
@@ -522,7 +521,7 @@ func TestTerminalReclaimsForegroundAndBackgroundJobs(t *testing.T) {
 			}
 			for {
 				var m protocol.Message
-				err := wsjson.Read(ctx, conn, &m)
+				err := readTerminal(ctx, conn, &m)
 				if m.Type == "term_exit" || err != nil {
 					break
 				}

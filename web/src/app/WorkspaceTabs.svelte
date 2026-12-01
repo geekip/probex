@@ -24,7 +24,13 @@
   let tabStrip = $state<HTMLDivElement>();
   const tabButtons = new Map<string, HTMLButtonElement>();
   const ids = $derived(tabs.map((tab) => tab.id));
+  function pick(id: string) {
+    active = id;
+    tabButtons.get(id)?.focus();
+  }
   function tabKeys(event: KeyboardEvent, id: string) {
+    if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey)
+      return;
     const index = tabs.findIndex((tab) => tab.id === id);
     let next: string | undefined;
     if (event.key === 'ArrowRight') next = tabs[(index + 1) % tabs.length]?.id;
@@ -34,8 +40,7 @@
     if (event.key === 'End') next = tabs.at(-1)?.id;
     if (next) {
       event.preventDefault();
-      active = next;
-      tabButtons.get(next)?.focus();
+      pick(next);
     }
   }
   $effect(() => {
@@ -66,10 +71,9 @@
   role="tablist"
   aria-label={t('terminalHint')}
 >
-  {#each tabs as tab, index (tab.id)}
+  {#each tabs as tab (tab.id)}
     <TabContextMenu
       id={tab.id}
-      {index}
       {ids}
       active={active === tab.id}
       reloadLabel="reconnect"

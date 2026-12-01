@@ -22,25 +22,6 @@
   width: 28px;
   height: 27px;
 }
-.toast {
-  position: fixed;
-  right: 22px;
-  bottom: 22px;
-  z-index: 100;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  max-width: calc(100vw - 32px);
-  padding: 10px 12px 10px 16px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  box-shadow: 0 4px 25px #00000015;
-  font-size: 13px;
-  border-radius: 8px;
-}
-.toast > svg {
-  color: var(--accent);
-}
 .overview {
   max-width: 1220px;
   margin: 0 auto;
@@ -89,7 +70,7 @@
 tbody tr:last-child td {
   border-bottom: none;
 }
-tbody tr:hover {
+tbody tr:hover:not(:where(.file-status-row)) {
   background: var(--bg);
 }
 .device-icon {
@@ -333,6 +314,7 @@ tbody tr:hover {
   max-height: 160px;
   overflow: auto;
   overflow-wrap: anywhere;
+  white-space: pre-line;
   border-radius: 6px;
   background: var(--surface-hover);
   font-size: 12px;
@@ -380,19 +362,20 @@ tbody tr:hover {
   letter-spacing: -0.05em;
 }
 .login-card form {
+  display: grid;
+  gap: 15px;
   margin-top: 27px;
 }
-.token-input {
+.password-input {
   display: flex;
   align-items: center;
   gap: 10px;
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 0 11px;
-  margin-bottom: 15px;
   color: var(--muted);
 }
-.token-input input {
+.password-input input {
   height: 40px;
   flex: 1;
   min-width: 0;
@@ -497,13 +480,16 @@ tbody tr:hover {
   min-width: 0;
 }
 .search-input:focus-within,
-.token-input:focus-within {
+.password-input:focus-within {
   border-color: var(--focus-border);
   box-shadow: none;
   outline: none;
 }
+.password-input:has(input[aria-invalid='true']) {
+  border-color: var(--error);
+}
 .search-input input:focus,
-.token-input input:focus {
+.password-input input:focus {
   box-shadow: none;
 }
 .search-empty {
@@ -559,25 +545,32 @@ tbody tr:hover {
   position: relative;
 }
 .workspace-count {
+  --count-size: 14px;
   position: absolute;
   top: -3px;
   right: -4px;
-  min-width: 12px;
-  padding: 1px 3px;
-  border-radius: 8px;
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--count-size);
+  height: var(--count-size);
+  padding: 0 3px;
+  border-radius: 999px;
   background: var(--accent);
   color: var(--on-accent);
   font-size: 8px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
 }
 .workspace-tools.tools-labeled .workspace-tool {
   width: auto;
   border: 1px solid var(--border);
 }
 .tools-labeled .workspace-count {
+  --count-size: 16px;
   position: static;
-  min-width: 16px;
   font-size: 10px;
-  text-align: center;
 }
 .sidebar .brand-area > .workspace-menu {
   margin-left: auto;

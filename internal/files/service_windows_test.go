@@ -15,12 +15,9 @@ import (
 func TestServiceWindowsSystemDriveListing(t *testing.T) {
 	s := newService(t)
 	root := os.Getenv("SystemDrive") + `\`
-	for _, hidden := range []string{"false", "true"} {
-		var list Listing
-		serviceRequest(t, s, "GET", "/files?path="+url.QueryEscape(root)+"&hidden="+hidden+"&fields=size,mtime", "owner", nil, nil, 200, &list)
-		if !strings.EqualFold(list.Path, root) || len(list.Entries) == 0 {
-			t.Fatalf("system drive listing: %+v", list)
-		}
+	path, rows := testDirectory(t, s, Request{Op: "list", Path: root})
+	if !strings.EqualFold(path, root) || len(rows) == 0 {
+		t.Fatalf("system drive %s returned %d rows", path, len(rows))
 	}
 }
 
@@ -44,20 +41,19 @@ func TestServiceWindowsCachedHiddenAttributes(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	isHidden, err := hidden(entries[0])
-	if err != nil || !isHidden {
-		t.Fatalf("enumeration attributes were not used: hidden=%v err=%v", isHidden, err)
+	info, err := entries[0].Info()
+	if err != nil || !hidden(info) {
+		t.Fatalf("cached entry attributes unavailable: %v", err)
 	}
 }
 
 func TestServiceWindowsDrivesPathsAndMetadata(t *testing.T) {
 	s := newService(t)
-	var list Listing
-	serviceRequest(t, s, "GET", "/files", "owner", nil, nil, 200, &list)
-	if len(list.Entries) == 0 {
+	_, rows := testDirectory(t, s, Request{Op: "list"})
+	if len(rows) == 0 {
 		t.Fatal("no drives")
 	}
-	for _, e := range list.Entries {
+	for _, e := range rows {
 		if !filepath.IsAbs(e.Path) || e.Type != "directory" {
 			t.Fatal(e)
 		}
@@ -77,18 +73,19 @@ func TestServiceWindowsDrivesPathsAndMetadata(t *testing.T) {
 	if err := windows.SetFileAttributes(p, windows.FILE_ATTRIBUTE_HIDDEN); err != nil {
 		t.Fatal(err)
 	}
-	serviceRequest(t, s, "GET", "/files?path="+url.QueryEscape(dir)+"&fields=mode,owner,group,size", "owner", nil, nil, 200, &list)
-	if list.Files != 0 || list.Directories != 1 {
-		t.Fatal(list)
+	_, rows = testDirectory(t, s, Request{Op: "list", Path: dir})
+	if len(rows) != 2 {
+		t.Fatalf("expected hidden file and visible subdirectory: %+v", rows)
 	}
-	serviceRequest(t, s, "GET", "/files?path="+url.QueryEscape(dir)+"&fields=mode,owner,group,size&hidden=true", "owner", nil, nil, 200, &list)
-	if list.Files != 1 {
-		t.Fatal(list)
-	}
-	for _, e := range list.Entries {
+	byName := map[string]Entry{}
+	for _, e := range rows {
+		byName[e.Name] = e
 		if e.UID != nil || e.Owner != nil || e.Mode != nil {
 			t.Fatal("invented POSIX metadata", e)
 		}
+	}
+	if file, dir := byName["hidden.txt"], byName["sub"]; file.Type != "file" || !file.Hidden || dir.Type != "directory" || dir.Hidden {
+		t.Fatalf("incorrect Windows attributes: %+v", rows)
 	}
 	var u Upload
 	serviceRequest(t, s, "POST", "/uploads", "owner", UploadRequest{Directory: dir, Relative: "sub\\file.txt", Size: 3}, nil, 201, &u)

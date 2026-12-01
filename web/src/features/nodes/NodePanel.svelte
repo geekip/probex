@@ -12,7 +12,6 @@
   let {
     node,
     active,
-    loadingFiles,
     historyPaused,
     manager,
     onerror,
@@ -21,13 +20,11 @@
     onreview,
     onremove,
     onenrollment,
+    onrefreshnode,
     onopen,
-    onrenamed,
-    onremoved,
   }: {
     node: Node;
     active: boolean;
-    loadingFiles: boolean;
     historyPaused: boolean;
     manager: Transfers;
     onerror: (message: string) => void;
@@ -36,9 +33,8 @@
     onreview: (node: Node, action: 'approve' | 'reject') => void;
     onremove: () => void;
     onenrollment: () => void;
+    onrefreshnode: () => Promise<void>;
     onopen: (entry: FileEntry) => void;
-    onrenamed: (path: string, destination: string) => void;
-    onremoved: (paths: string[]) => void;
   } = $props();
   let tab = $state('info'),
     filesMounted = $state(false),
@@ -87,7 +83,6 @@
           {t(item.label)}
         </button>{/each}
     </div>
-    <NodeMenu {node} {onrename} {onenrollment} {onremove} {onreview} />
   </header>
   <div
     class="node-panel-tab"
@@ -98,11 +93,15 @@
   >
     <NodeInfo
       {node}
-      {manager}
-      active={active && tab === 'info' && !historyPaused}
+      active={active && tab === 'info'}
+      paused={historyPaused}
       {onerror}
       {onrequestconfirm}
-    />
+    >
+      {#snippet actions()}
+        <NodeMenu {node} {onrename} {onenrollment} {onremove} {onreview} />
+      {/snippet}
+    </NodeInfo>
   </div>
   <div
     class="node-panel-tab"
@@ -114,13 +113,11 @@
     {#if filesMounted}<FileBrowser
         {node}
         active={active && tab === 'files'}
-        {loadingFiles}
         {manager}
         {onerror}
         {onrequestconfirm}
+        {onrefreshnode}
         {onopen}
-        {onrenamed}
-        {onremoved}
       />{/if}
   </div>
   <div
@@ -132,7 +129,6 @@
   >
     {#if forwardsMounted}<Forwards
         {node}
-        {manager}
         active={active && tab === 'forwards'}
         {onrequestconfirm}
       />{/if}

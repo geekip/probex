@@ -25,7 +25,7 @@ func TestRecursiveCopyPreservesLinksAndRejectsSpecialFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := copyEntry(context.Background(), source, destination); err != nil {
+	if _, err := copyEntry(context.Background(), source, destination, false); err != nil {
 		t.Fatal(err)
 	}
 	for name, target := range map[string]string{"link": "file", "broken": "missing", "cycle": "."} {
@@ -40,7 +40,7 @@ func TestRecursiveCopyPreservesLinksAndRejectsSpecialFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	failed := filepath.Join(dir, "failed")
-	if err := copyEntry(context.Background(), source, failed); err == nil {
+	if _, err := copyEntry(context.Background(), source, failed, false); err == nil {
 		t.Fatal("copied special file")
 	}
 	if _, err := os.Stat(failed); !os.IsNotExist(err) {

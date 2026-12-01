@@ -5,14 +5,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"probex/internal/protocol"
 	"probex/internal/tunnel"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/coder/websocket"
 )
 
 func TestAgentEntryNeverFollowsRedirects(t *testing.T) {
@@ -27,24 +26,16 @@ func TestAgentEntryNeverFollowsRedirects(t *testing.T) {
 	}))
 	defer entry.Close()
 	ctx := t.Context()
-	id := identity{ID: "1", Key: "fixture"}
-	client, err := protocol.HTTPClient("")
-	if err != nil {
-		t.Fatal(err)
-	}
 	ws := strings.Replace(entry.URL, "http", "ws", 1) + "/agent"
-	s := session{client: client, endpoint: ws, ctx: ctx, identity: id}
 	checks := map[string]func() error{
-		"registration": func() error { return awaitApproval(ctx, Config{Server: entry.URL, Name: "sample"}, &id, client) },
-		"control": func() error {
-			_, err := connect(ctx, Config{EnrollmentToken: "fixture"}, id, ws, client)
-			return err
+		"registration": func() error {
+			return Run(ctx, Config{Server: entry.URL, Name: "sample", State: filepath.Join(t.TempDir(), "id")})
 		},
-		"data": func() error { return s.runStream(ctx, protocol.Message{Purpose: "file"}) },
+		"control": func() error { return Run(ctx, Config{Server: ws, State: filepath.Join(t.TempDir(), "id")}) },
 	}
 	for name, check := range checks {
 		t.Run(name, func(t *testing.T) {
-			if err := check(); err == nil || !strings.Contains(err.Error(), "redirect refused") || reached.Load() {
+			if err := check(); err == nil || reached.Load() {
 				t.Fatalf("unexpected redirect result: %v, reached destination: %v", err, reached.Load())
 			}
 		})
@@ -93,20 +84,12 @@ func TestUDPWriteFailureClosesOnlyItsFlow(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	done := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	agent, client := net.Pipe()
+	go func() {
 		defer close(done)
-		conn, err := websocket.Accept(w, r, nil)
-		if err != nil {
-			return
-		}
-		_ = proxyUDP(ctx, tunnel.New(ctx, conn), target.LocalAddr().String(), 10*time.Second)
-	}))
-	defer server.Close()
-	conn, _, err := websocket.Dial(ctx, strings.Replace(server.URL, "http", "ws", 1), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stream := tunnel.New(ctx, conn)
+		_ = proxyUDP(ctx, tunnel.New(ctx, agent), target.LocalAddr().String(), 10*time.Second)
+	}()
+	stream := tunnel.New(ctx, client)
 	defer func() { stream.Close(); <-done }()
 	exchange := func(send, want tunnel.Datagram) {
 		t.Helper()

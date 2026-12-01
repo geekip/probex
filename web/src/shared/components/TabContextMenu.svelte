@@ -6,7 +6,6 @@
 
   let {
     id,
-    index,
     ids,
     active,
     reloadLabel,
@@ -17,7 +16,6 @@
     children,
   }: {
     id: ID;
-    index: number;
     ids: ID[];
     active: boolean;
     reloadLabel: Message;
@@ -28,6 +26,7 @@
     children: Snippet;
   } = $props();
   let keepPointerFocus = false;
+  const index = $derived(ids.indexOf(id));
 </script>
 
 <ContextMenu.Root>
@@ -72,6 +71,9 @@
         onSelect={() => onclose(ids.filter((other) => other !== id))}
       >
         {t('closeOthers')}
+      </ContextMenu.Item>
+      <ContextMenu.Item class="menu-item" onSelect={() => onclose(ids)}>
+        {t('closeAll')}
       </ContextMenu.Item>
     </ContextMenu.Content>
   </ContextMenu.Portal>

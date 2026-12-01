@@ -1,7 +1,7 @@
 package server_test
 
 import (
-	"net/url"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"probex/internal/files"
@@ -11,8 +11,8 @@ import (
 func TestFileLinksAgentTextTargetsAndSharedSave(t *testing.T) {
 	f := newFixture(t, false)
 	f.startAgent()
-	node, owner := f.node(), openFileOwner(t, f)
-	base := "/api/nodes/" + node.ID
+	node := f.node()
+	browser := newFileBrowser(t, f, node.ID)
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -25,15 +25,23 @@ func TestFileLinksAgentTextTargetsAndSharedSave(t *testing.T) {
 		path string
 		hard bool
 	}{{soft, false}, {hard, true}} {
-		jsonFileRequest(t, f, "POST", base+"/links", owner.id, map[string]any{"path": c.path, "target": target, "hard": c.hard}, 201, nil)
+		browser.exchange(t, files.Request{Op: "link.create", Path: c.path, Target: target, Hard: c.hard}, "", 200)
 	}
-	var entry files.Entry
-	jsonFileRequest(t, f, "GET", base+"/resolve?path="+url.QueryEscape(soft), owner.id, nil, 200, &entry)
+	resolve := func(path string) files.Entry {
+		t.Helper()
+		_, data, _ := browser.exchange(t, files.Request{Op: "resolve", Path: path}, "", 200)
+		var e files.Entry
+		if err := json.Unmarshal([]byte(data), &e); err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	entry := resolve(soft)
 	if entry.Path != target || entry.Type != "file" {
 		t.Fatal(entry)
 	}
 	var document textDocument
-	jsonFileRequest(t, f, "GET", textURL(node.ID, soft), owner.id, nil, 200, &document)
+	document = browser.read(t, soft, "auto", 200)
 	if document.Path != target || document.Text != "original\n" {
 		t.Fatal(document)
 	}
@@ -41,7 +49,7 @@ func TestFileLinksAgentTextTargetsAndSharedSave(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jsonFileRequest(t, f, "PUT", textURL(node.ID, soft), owner.id, textSave("edited\n", "utf-8", document.Version, false, false), 200, &document)
+	document, _ = browser.save(t, soft, "edited\n", "utf-8", document.Version, false, false, 200)
 	for _, path := range []string{target, hard, soft} {
 		data, err := os.ReadFile(path)
 		if err != nil || string(data) != "edited\n" {
@@ -55,21 +63,21 @@ func TestFileLinksAgentTextTargetsAndSharedSave(t *testing.T) {
 	if _, err := os.Readlink(soft); err != nil {
 		t.Fatal("save replaced symlink", err)
 	}
-	jsonFileRequest(t, f, "GET", textURL(node.ID, hard), owner.id, nil, 200, &document)
+	document = browser.read(t, hard, "auto", 200)
 	if err := os.WriteFile(target, []byte("external edit\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	jsonFileRequest(t, f, "PUT", textURL(node.ID, hard), owner.id, textSave("stale", "utf-8", document.Version, false, false), 409, nil)
+	browser.save(t, hard, "stale", "utf-8", document.Version, false, false, 409)
 	if data, err := os.ReadFile(target); err != nil || string(data) != "external edit\n" {
 		t.Fatal(string(data), err)
 	}
 	// A client can edit through the alias API while the returned path identifies
 	// the real document. Removing the alias must leave both hard names intact.
-	jsonFileRequest(t, f, "DELETE", base+"/file?path="+url.QueryEscape(soft), owner.id, nil, 200, nil)
+	browser.exchange(t, files.Request{Op: "remove", Path: soft}, "", 200)
 	if _, err := os.Stat(target); err != nil {
 		t.Fatal(err)
 	}
-	jsonFileRequest(t, f, "GET", base+"/resolve?path="+url.QueryEscape(dir), owner.id, nil, 200, &entry)
+	entry = resolve(dir)
 	if entry.Type != "directory" {
 		t.Fatal(entry)
 	}

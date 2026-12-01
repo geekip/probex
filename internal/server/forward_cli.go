@@ -1,10 +1,10 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
-	"net/url"
 	"os"
 	"probex/internal/protocol"
 	"strconv"
@@ -67,12 +67,12 @@ func resolveNode(nodes []protocol.Node, name string) (protocol.Node, error) {
 	return *selected, nil
 }
 
-func forwardCommand(mode string, args []string, pairs []forwardPair, filter string, request func(string, string, any, any) error) error {
+func forwardCommand(ctx context.Context, mode string, args []string, pairs []forwardPair, filter string, client *adminClient) error {
 	if mode == "remove" {
 		var failures []error
 		for _, id := range args {
 			var result map[string]bool
-			if err := request("DELETE", "/api/forwards/"+id, nil, &result); err != nil {
+			if err := client.call(ctx, "forwards.remove", "", id, nil, &result); err != nil {
 				fmt.Fprintf(os.Stderr, "forward %s: %v\n", id, err)
 				failures = append(failures, err)
 			} else {
@@ -83,21 +83,21 @@ func forwardCommand(mode string, args []string, pairs []forwardPair, filter stri
 	}
 	var nodes []protocol.Node
 	if mode != "list" || filter != "" {
-		if err := request("GET", "/api/nodes", nil, &nodes); err != nil {
+		if err := client.call(ctx, "nodes.list", "", "", nil, &nodes); err != nil {
 			return err
 		}
 	}
 	if mode == "list" {
-		path := "/api/forwards"
+		nodeID := ""
 		if filter != "" {
 			n, err := resolveNode(nodes, filter)
 			if err != nil {
 				return err
 			}
-			path += "?node_id=" + url.QueryEscape(n.ID)
+			nodeID = n.ID
 		}
 		var list []Forward
-		if err := request("GET", path, nil, &list); err != nil {
+		if err := client.call(ctx, "forwards.list", nodeID, "", nil, &list); err != nil {
 			return err
 		}
 		fmt.Println("ID\tNODE\tNODE_ID\tPROTOCOL\tLISTEN\tTARGET\tSTATUS\tERROR")
@@ -112,7 +112,7 @@ func forwardCommand(mode string, args []string, pairs []forwardPair, filter stri
 		f := pair.config
 		if err == nil {
 			var result Forward
-			err = request("POST", "/api/forwards", map[string]any{"node_id": node.ID, "protocol": f.Protocol, "listen_addr": f.ListenAddr, "target_host": f.TargetHost, "target_port": f.TargetPort}, &result)
+			err = client.call(ctx, "forwards.create", "", "", map[string]any{"node_id": node.ID, "protocol": f.Protocol, "listen_addr": f.ListenAddr, "target_host": f.TargetHost, "target_port": f.TargetPort}, &result)
 			if err == nil {
 				fmt.Printf("%s\t%s\t%s\t%s\t%s\t%s\t%s\n", result.ID, result.NodeName, result.NodeID, result.Protocol, result.ListenAddr, net.JoinHostPort(result.TargetHost, strconv.Itoa(result.TargetPort)), result.Status)
 				if result.Status == "listen_error" {

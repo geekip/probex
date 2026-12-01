@@ -13,11 +13,11 @@ import (
 	"syscall"
 )
 
-func roots() ([]Entry, bool, error)      { return nil, false, nil }
-func hidden(d fs.DirEntry) (bool, error) { return strings.HasPrefix(d.Name(), "."), nil }
+func roots() ([]Entry, bool, error) { return nil, false, nil }
+func hidden(info fs.FileInfo) bool  { return strings.HasPrefix(info.Name(), ".") }
 func metadata(e *Entry, info fs.FileInfo, has func(string) bool) {
 	if has("mode") {
-		mode := info.Mode().String()
+		mode := formatUnixMode(info.Mode())
 		e.Mode = &mode
 	}
 	stat := info.Sys().(*syscall.Stat_t)
@@ -35,6 +35,26 @@ func metadata(e *Entry, info fs.FileInfo, has func(string) bool) {
 			e.Group = &group.Name
 		}
 	}
+}
+
+func formatUnixMode(mode fs.FileMode) string {
+	flags := []fs.FileMode{os.ModeSetuid, os.ModeSetgid, os.ModeSticky}
+	text := []byte((mode &^ (flags[0] | flags[1] | flags[2])).String())
+	for i, flag := range flags {
+		if mode&flag == 0 {
+			continue
+		}
+		pos := len(text) - 7 + 3*i
+		symbol := byte('s')
+		if flag == os.ModeSticky {
+			symbol = 't'
+		}
+		if text[pos] != 'x' {
+			symbol -= 'a' - 'A'
+		}
+		text[pos] = symbol
+	}
+	return string(text)
 }
 
 func preserveOwner(file *os.File, original fs.FileInfo) error {

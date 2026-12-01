@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
-	"net/http"
 	"net/http/httptest"
 	"os"
 	"probex/internal/agent"
@@ -15,60 +14,91 @@ import (
 	"time"
 )
 
-func candidate(f *fixture, method, id, key, name string, want int) protocol.Node {
+func candidate(f *fixture, id, key, name, want string) protocol.Message {
 	f.t.Helper()
-	body, _ := json.Marshal(map[string]string{"name": name})
-	path := "/register"
-	if method == "GET" {
-		path = "/registration"
-	}
-	req, err := http.NewRequest(method, f.http.URL+path, bytes.NewReader(body))
+	ctx, cancel := context.WithTimeout(f.t.Context(), 3*time.Second)
+	defer cancel()
+	conn, err := protocol.DialNative(ctx, f.http.NativeURL, nil, protocol.NativeHello{Purpose: "register", NodeID: id, Key: key, Name: name, Info: &protocol.Info{}})
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	req.Header.Set("X-Probex-ID", id)
-	req.Header.Set("Authorization", "Bearer "+key)
-	response, err := http.DefaultClient.Do(req)
-	if err != nil {
+	defer conn.Close()
+	var reply protocol.Message
+	if err := protocol.NewNativeSession(conn).ReadJSON(ctx, &reply); err != nil {
 		f.t.Fatal(err)
 	}
-	defer response.Body.Close()
-	if response.StatusCode != want {
-		f.t.Fatalf("candidate %s got%d want%d", method, response.StatusCode, want)
+	if want == "error" {
+		if reply.Type != "error" || reply.Error == "" {
+			f.t.Fatalf("expected registration rejection, got %+v", reply)
+		}
+	} else if reply.Type != "registration" || reply.Admission != want || reply.ID == "" {
+		f.t.Fatalf("expected registration %s, got %+v", want, reply)
 	}
-	var n protocol.Node
-	if err = json.NewDecoder(response.Body).Decode(&n); err != nil {
-		f.t.Fatal(err)
-	}
-	return n
+	return reply
 }
 
 func TestRegistrationApprovalGatesControlAndRejectionReleasesName(t *testing.T) {
 	f := newFixture(t, true)
 	key := protocol.RandomID()
-	id := ""
-	n := candidate(f, "POST", id, key, "request-node", 202)
+	reply := candidate(f, "", key, "request-node", "review")
+	id := reply.ID
+	var n protocol.Node
+	f.rpc("nodes.get", id, "", nil, 200, &n)
 	if n.Admission != "review" || n.Status != "review" || n.JoinMode != "request" || n.JoinedAt != nil {
 		t.Fatal(n)
 	}
-	id = n.ID
-	candidate(f, "POST", id, key, "request-node", 202)
-	candidate(f, "POST", "", protocol.RandomID(), "request-node", 409)
-	candidate(f, "GET", id, protocol.RandomID(), "", 403)
-	f.request("POST", "/api/nodes/"+id+"/commands", map[string]any{"command": "id", "timeout_seconds": 5}, 409, nil)
-	f.request("POST", "/api/nodes/"+id+"/reject", map[string]string{}, 200, &n)
+	if got := candidate(f, id, key, "request-node", "review"); got.ID != id {
+		t.Fatal("reconnected registration changed node ID", got.ID)
+	}
+	candidate(f, "", protocol.RandomID(), "request-node", "error")
+	candidate(f, id, protocol.RandomID(), "request-node", "error")
+	f.rpc("commands.start", id, "", map[string]any{"command": "id", "timeout_seconds": 5}, 409, nil)
+	f.rpc("nodes.reject", id, "", map[string]string{}, 200, &n)
 	if n.Status != "rejected" {
 		t.Fatal(n)
 	}
-	candidate(f, "GET", id, key, "", 403)
-	candidate(f, "POST", id, key, "request-node", 403)
+	candidate(f, id, key, "request-node", "rejected")
 	var invitation struct {
 		Node protocol.Node `json:"node"`
 		Key  string        `json:"key"`
 	}
-	f.request("POST", "/api/nodes", map[string]string{"name": "request-node"}, 201, &invitation)
-	f.request("POST", "/api/nodes/"+id+"/approve", map[string]string{}, 409, nil)
-	f.request("POST", "/api/nodes/"+invitation.Node.ID+"/approve", map[string]string{}, 409, nil)
+	f.rpc("nodes.add", "", "", map[string]string{"name": "request-node"}, 200, &invitation)
+	f.rpc("nodes.approve", id, "", map[string]string{}, 409, nil)
+	f.rpc("nodes.approve", invitation.Node.ID, "", map[string]string{}, 409, nil)
+}
+
+func TestPendingRegistrationReceivesDecision(t *testing.T) {
+	for _, decision := range []struct{ action, admission string }{{"approve", "approved"}, {"reject", "rejected"}, {"delete", "deleted"}} {
+		t.Run(decision.action, func(t *testing.T) {
+			f := newFixture(t, true)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			key := protocol.RandomID()
+			const name = "request"
+			conn, err := protocol.DialNative(ctx, f.http.NativeURL, nil, protocol.NativeHello{Purpose: "register", Key: key, Name: name, Info: &protocol.Info{}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			session := protocol.NewNativeSession(conn)
+			var pending protocol.Message
+			if err := session.ReadJSON(ctx, &pending); err != nil || pending.Type != "registration" || pending.Admission != "review" || pending.ID == "" {
+				t.Fatal("expected pending registration", pending, err)
+			}
+			if decision.action == "delete" {
+				f.rpc("nodes.remove", pending.ID, "", nil, 200, nil)
+			} else {
+				f.rpc("nodes."+decision.action, pending.ID, "", nil, 200, nil)
+			}
+			var result protocol.Message
+			if err := session.ReadJSON(ctx, &result); err != nil || result.Type != "registration" || result.Admission != decision.admission || result.ID != pending.ID {
+				t.Fatalf("decision push: %+v, %v", result, err)
+			}
+			if decision.action != "delete" {
+				candidate(f, pending.ID, key, name, decision.admission)
+			}
+		})
+	}
 }
 
 func TestProactiveAgentWaitsThenJoinsAndRejoins(t *testing.T) {
@@ -78,14 +108,14 @@ func TestProactiveAgentWaitsThenJoinsAndRejoins(t *testing.T) {
 		f.cancel = cancel
 		f.done = make(chan error, 1)
 		go func() {
-			f.done <- agent.Run(ctx, agent.Config{Server: f.http.URL, Name: "requested", State: f.state, Rejoin: rejoin})
+			f.done <- agent.Run(ctx, agent.Config{Server: f.http.NativeURL, Name: "requested", State: f.state, Rejoin: rejoin})
 		}()
 	}
 	waiting := func() protocol.Node {
 		deadline := time.Now().Add(10 * time.Second)
 		for time.Now().Before(deadline) {
 			var nodes []protocol.Node
-			f.request("GET", "/api/nodes", nil, 200, &nodes)
+			f.rpc("nodes.list", "", "", nil, 200, &nodes)
 			for _, n := range nodes {
 				if n.Name == "requested" && n.Admission == "review" {
 					return n
@@ -101,7 +131,7 @@ func TestProactiveAgentWaitsThenJoinsAndRejoins(t *testing.T) {
 	if review.Online {
 		t.Fatal("review node connected")
 	}
-	f.request("POST", "/api/nodes/"+review.ID+"/approve", map[string]string{}, 200, nil)
+	f.rpc("nodes.approve", review.ID, "", map[string]string{}, 200, nil)
 	first := f.node()
 	if first.ID != review.ID || first.JoinedAt == nil {
 		t.Fatal(first)
@@ -111,9 +141,9 @@ func TestProactiveAgentWaitsThenJoinsAndRejoins(t *testing.T) {
 		t.Fatal(result)
 	}
 	f.stopAgent()
-	f.request("DELETE", "/api/nodes/"+first.ID, nil, 200, nil)
+	f.rpc("nodes.remove", first.ID, "", nil, 200, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	err := agent.Run(ctx, agent.Config{Server: f.http.URL, State: f.state})
+	err := agent.Run(ctx, agent.Config{Server: f.http.NativeURL, State: f.state})
 	cancel()
 	if err == nil {
 		t.Fatal("deleted identity reconnected")
@@ -123,7 +153,7 @@ func TestProactiveAgentWaitsThenJoinsAndRejoins(t *testing.T) {
 	if second.ID == first.ID {
 		t.Fatal("rejoin reused revoked identity")
 	}
-	f.request("POST", "/api/nodes/"+second.ID+"/approve", map[string]string{}, 200, nil)
+	f.rpc("nodes.approve", second.ID, "", map[string]string{}, 200, nil)
 	if got := f.node(); got.ID != second.ID {
 		t.Fatal(got)
 	}
@@ -134,12 +164,12 @@ func TestDeletedNameRecreatedAndNewKeyReplacesSavedIdentity(t *testing.T) {
 	f.startAgent()
 	first := f.node()
 	f.stopAgent()
-	f.request("DELETE", "/api/nodes/"+first.ID, nil, 200, nil)
+	f.rpc("nodes.remove", first.ID, "", nil, 200, nil)
 	if err := os.Remove(f.state); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	err := agent.Run(ctx, agent.Config{Server: f.http.URL, JoinKey: f.join, State: f.state})
+	err := agent.Run(ctx, agent.Config{Server: f.http.NativeURL, JoinKey: f.join, State: f.state})
 	cancel()
 	if err == nil {
 		t.Fatal("deleted key accepted after state removal")
@@ -148,7 +178,7 @@ func TestDeletedNameRecreatedAndNewKeyReplacesSavedIdentity(t *testing.T) {
 		Node protocol.Node `json:"node"`
 		Key  string        `json:"key"`
 	}
-	f.request("POST", "/api/nodes", map[string]string{"name": "test-node"}, 201, &next)
+	f.rpc("nodes.add", "", "", map[string]string{"name": "test-node"}, 200, &next)
 	if next.Node.ID == first.ID {
 		t.Fatal("deleted record reused")
 	}
@@ -170,7 +200,7 @@ func TestTLSArgumentsAndTrustedProxyCookies(t *testing.T) {
 		remote, forwarded string
 		tls, secure       bool
 	}{{"127.0.0.1:1", "", false, false}, {"127.0.0.1:1", "https", false, true}, {"198.51.100.1:1", "https", false, false}, {"198.51.100.1:1", "", true, true}} {
-		body, _ := json.Marshal(map[string]string{"token": f.admin})
+		body, _ := json.Marshal(map[string]string{"password": f.admin})
 		req := httptest.NewRequest("POST", "http://probe.test/api/login", bytes.NewReader(body))
 		req.RemoteAddr = c.remote
 		req.Header.Set("X-Forwarded-Proto", c.forwarded)

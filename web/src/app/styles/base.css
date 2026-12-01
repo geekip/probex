@@ -23,6 +23,8 @@
   --success: #16845e;
   --success-soft: #eaf6ee;
   --error: #c44d45;
+  --warning: #e6a23c;
+  --info: #27649b;
   --terminal: #fff;
   accent-color: var(--accent);
   color-scheme: light;
@@ -41,6 +43,8 @@
   --success: #79c8a5;
   --success-soft: #233e30;
   --error: #ef9b93;
+  --warning: #ecc178;
+  --info: #92c4ef;
   --terminal: #181818;
   color: var(--text);
   background: var(--bg);
@@ -262,12 +266,20 @@ td {
   font-size: 12px;
   border-bottom: 1px solid var(--border);
 }
+.file-window,
+.transfer-window {
+  z-index: 55;
+}
+.file-window.front,
+.transfer-window.front {
+  z-index: 60;
+}
 .dialog-overlay {
   position: fixed;
   inset: 0;
   background: #0006;
   backdrop-filter: blur(3px);
-  z-index: 40;
+  z-index: 65;
 }
 .dialog-heading {
   display: flex;
@@ -309,7 +321,7 @@ td {
   border: 1px solid var(--border);
   border-radius: 11px;
   box-shadow: 0 20px 80px #0003;
-  z-index: 50;
+  z-index: 68;
   outline: none;
 }
 .dialog-actions {
@@ -353,6 +365,14 @@ td {
   resize: vertical;
   word-break: break-all;
 }
+.form-field {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.join-content .form-field > label {
+  margin-bottom: 2px;
+}
 .join-node {
   display: flex;
   align-items: center;
@@ -367,12 +387,74 @@ td {
   color: var(--muted);
   margin-top: 10px;
 }
-.inline-error {
-  color: var(--error);
-}
-.inline-error {
+.feedback {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--feedback-tone) 24%, var(--surface));
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--feedback-tone) 8%, var(--surface));
+  color: var(--feedback-tone);
   font-size: 12px;
-  margin-top: 8px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.feedback[data-tone='error'] {
+  --feedback-tone: var(--error);
+}
+.feedback[data-tone='success'] {
+  --feedback-tone: var(--success);
+}
+.feedback[data-tone='warning'] {
+  --feedback-tone: var(--warning);
+}
+.feedback[data-tone='info'] {
+  --feedback-tone: var(--info);
+}
+.feedback[data-placement='field'][data-tone='info'] {
+  --feedback-tone: var(--muted);
+}
+.feedback > svg {
+  margin-top: 2px;
+}
+.feedback[data-placement='field'] {
+  margin-top: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.form-field > .feedback[data-placement='field'] {
+  margin: 0;
+}
+.feedback[data-placement='toast'] {
+  position: fixed;
+  top: max(12px, env(safe-area-inset-top));
+  left: 50%;
+  z-index: 130;
+  transform: translateX(-50%);
+  align-items: center;
+  gap: 9px;
+  width: max-content;
+  max-width: min(540px, calc(100vw - 24px));
+  margin: 0;
+  padding: 8px 10px;
+  box-shadow: 0 4px 24px #0002;
+  font-size: 13px;
+}
+.feedback[data-placement='toast'] > svg {
+  margin-top: 0;
+}
+.feedback[data-placement='toast'] > span {
+  min-width: 0;
+  max-height: 40dvh;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+.feedback[data-placement='toast'] > button {
+  flex-shrink: 0;
 }
 @media (max-width: 768px) {
   th,
@@ -403,6 +485,9 @@ td {
   box-shadow: none;
   outline: none;
 }
+:root :is(input, textarea, select)[aria-invalid='true'] {
+  border-color: var(--error);
+}
 :root input:is([type='checkbox'], [type='radio']):focus-visible {
   outline: 1px solid var(--focus-border);
   outline-offset: 2px;
@@ -418,4 +503,28 @@ td {
   font-size: 10px;
   color: var(--muted);
   padding: 6px 9px 3px;
+}
+
+.ui-switch {
+  width: 30px;
+  height: 18px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-hover);
+}
+.ui-switch[data-state='checked'] {
+  background: var(--accent);
+}
+.ui-switch-thumb {
+  display: block;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--muted);
+  transition: transform 0.15s;
+}
+.ui-switch[data-state='checked'] .ui-switch-thumb {
+  transform: translateX(12px);
+  background: var(--on-accent);
 }

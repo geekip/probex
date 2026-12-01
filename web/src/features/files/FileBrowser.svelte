@@ -1,24 +1,26 @@
 <script lang="ts">
-  import { onDestroy, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
+  import { SvelteMap } from 'svelte/reactivity';
   import { ContextMenu, DropdownMenu } from 'bits-ui';
   import {
-    ArrowLeft,
-    ArrowRight,
+    ChevronLeft,
+    ChevronRight,
     RotateCw,
-    MoreHorizontal,
+    ListChecks,
     Check,
     CircleAlert,
+    TriangleAlert,
+    FolderOpen,
   } from '@lucide/svelte';
   import copyText from 'clipboard-copy';
   import type { Node } from '@/features/nodes/types';
   import {
     FileError,
     directoryTarget,
-    fileJSON,
     parentPath,
+    pathWithin,
     remoteJoin,
     type FileEntry,
-    type FileListing,
     type FileLink,
   } from '@/features/files/api';
   import type { Transfers } from '@/features/transfers/store.svelte';
@@ -27,6 +29,7 @@
   import PendingLabel from '@/shared/components/PendingLabel.svelte';
   import FileNameDialog from '@/features/files/FileNameDialog.svelte';
   import FileLinkDialog from './FileLinkDialog.svelte';
+  import FilePermissionsDialog from './FilePermissionsDialog.svelte';
   import UploadPicker from './UploadPicker.svelte';
   import UploadConflictDialog from './UploadConflictDialog.svelte';
   import {
@@ -37,96 +40,115 @@
   } from './upload-preflight';
   import FileList from './FileList.svelte';
   import { compareFileEntries, isDirectory } from './entry-sort';
+  import { listDirectory, fileBatch, fileMetadata } from './directory';
   import { selectRows } from './selection';
   import FileActions from './FileActions.svelte';
   import { clipboard } from './clipboard.svelte';
   import { droppedFiles } from '@/features/transfers/picker';
   import { t } from '@/shared/settings.svelte';
+  import EditorEmptyState from './editor/EditorEmptyState.svelte';
+  import { useNotice } from '@/shared/notice';
+  import { useWorkspace } from '@/shared/workspace.svelte';
+  import type { FileChange } from '@/shared/updates';
+  import { fileColumns, type BrowserSettings } from '@/app/settings/model';
+  import {
+    browserSettings,
+    saveSettings,
+  } from '@/app/settings/preferences.svelte';
+  import { shortcutsFor, type Actions } from '@/app/settings/shortcuts';
   let {
     node,
     active,
-    loadingFiles,
     manager,
     onerror,
     onrequestconfirm,
+    onrefreshnode,
     onopen,
-    onrenamed,
-    onremoved,
   }: {
     node: Node;
     active: boolean;
-    loadingFiles: boolean;
     manager: Transfers;
     onerror: (message: string) => void;
     onrequestconfirm: (request: Confirmation) => void;
+    onrefreshnode: () => Promise<void>;
     onopen: (entry: FileEntry) => void;
-    onrenamed: (path: string, destination: string) => void;
-    onremoved: (paths: string[]) => void;
   } = $props();
+  const workspace = useWorkspace();
+  const notify = useNotice();
   const windows = $derived(node.info.os === 'windows');
+  let scrollTop = $state(0),
+    viewport = $state(0),
+    statusHeight = $state(0);
+  let scroller: HTMLDivElement;
   let path = $state(''),
     address = $state(''),
-    entries = $state<FileEntry[]>([]),
-    cursor = $state(''),
-    files = $state(0),
-    directories = $state(0);
+    entries = $state.raw<FileEntry[]>([]);
   let history = $state<string[]>([]),
     index = $state(-1),
     selection = $state<string[]>([]),
     anchor = $state('');
-  let hidden = $state(localStorage.getItem('probex.files-hidden') !== 'false');
-  let columns = $state<string[]>(
-    JSON.parse(
-      localStorage.getItem('probex.file-columns') ||
-        '["mtime","type","size","mode","owner"]',
-    ),
-  );
-  let query = $state(''),
-    sort = $state(localStorage.getItem('probex.files-sort') || 'name');
-  let order = $state<'asc' | 'desc'>(
-    localStorage.getItem('probex.files-order') === 'desc' ? 'desc' : 'asc',
-  );
-  let serviceFailed = $state(false),
-    operating = $state(false),
-    reconnecting = $state(false);
-  let busy = $state(false),
-    error = $state(''),
-    retryMode = $state<'more' | 'refresh' | null>(null),
+  const view = $derived(browserSettings.files);
+  const { hidden, columns, sort, order, rowHeight } = $derived(view);
+  let query = $state('');
+  let fileSearch: SearchPopover;
+  let operating = $state(false),
+    reconnecting = $state(false),
+    busy = $state(false),
+    loadFailure = $state<
+      | { kind: 'offline' | 'connection' }
+      | { kind: 'directory'; message: string }
+    >(),
     contextEntry = $state<FileEntry | null>(null);
+  const changedRows = new SvelteMap<string, boolean>();
+  let updating = $state(false);
+  let invalid = $state(false);
+  let redirect = $state<string>();
+  let patchTimer: ReturnType<typeof setTimeout> | undefined;
+  let patchController: AbortController | undefined;
   let dialog = $state<{
     kind: 'rename' | 'newFile' | 'newDirectory';
     target: string;
     entry?: FileEntry;
   } | null>(null);
   let linkDialog = $state<{ source?: string; directory: string } | null>(null);
+  let permissionEntry = $state.raw<FileEntry | null>(null);
   let controller: AbortController | undefined;
   let opened = false;
   let pendingDirectoryLink = '';
   let uploadPicker: UploadPicker;
   let uploadController: AbortController | undefined;
   let uploadPlan = $state.raw<UploadPlan | null>(null);
-  onDestroy(() => uploadController?.abort());
+  onDestroy(() => {
+    uploadController?.abort();
+    patchController?.abort();
+    clearTimeout(patchTimer);
+  });
   const searchText = $derived(query.toLowerCase());
   const matches = $derived(
-    searchText
-      ? entries.filter((entry) => entry.name.toLowerCase().includes(searchText))
-      : entries,
+    entries.filter(
+      (entry) =>
+        (hidden || !entry.hidden) &&
+        entry.name.toLowerCase().includes(searchText),
+    ),
   );
   const visibleEntries = $derived(
-    [...matches].sort((a, b) => compareFileEntries(a, b, sort, order)),
+    [...matches].sort((a, b) =>
+      compareFileEntries(a, b, sort, order, view.directoriesFirst),
+    ),
   );
   const visibleDirectories = $derived(
-    searchText ? matches.filter(isDirectory).length : directories,
+    matches.reduce((count, entry) => count + Number(isDirectory(entry)), 0),
   );
-  const visibleFiles = $derived(
-    searchText ? matches.length - visibleDirectories : files,
-  );
+  const visibleFiles = $derived(matches.length - visibleDirectories);
+  const selectedPaths = $derived(new Set(selection));
   const selected = $derived(
-    visibleEntries.filter((entry) => selection.includes(entry.path)),
+    selectedPaths.size
+      ? visibleEntries.filter((entry) => selectedPaths.has(entry.path))
+      : [],
   );
   const contextItems = $derived(
     contextEntry
-      ? selection.includes(contextEntry.path)
+      ? selectedPaths.has(contextEntry.path)
         ? selected
         : [contextEntry]
       : selected,
@@ -136,35 +158,56 @@
       ? contextEntry!
       : { name: '', path, type: 'directory' as const },
   );
-  const columnLabels = {
-    size: 'fileSize',
-    mtime: 'modifiedTime',
-    type: 'fileType',
-    mode: 'fileMode',
-    owner: 'fileOwner',
-  } as const;
+  const status = $derived.by(() => {
+    if (!workspace.owner || (node.online && loadFailure?.kind === 'connection'))
+      return {
+        icon: CircleAlert,
+        tone: 'error',
+        message: t('fileServiceFailed'),
+        action: 'reconnect',
+      } as const;
+    if (!node.online || loadFailure?.kind === 'offline')
+      return {
+        icon: TriangleAlert,
+        tone: 'warning',
+        message: t('nodeOffline'),
+        action: 'refreshNodeStatus',
+      } as const;
+    if (loadFailure?.kind === 'directory')
+      return {
+        icon: CircleAlert,
+        tone: 'error',
+        message: t('directoryLoadFailed') + ' · ' + loadFailure.message,
+        action: 'retryLoad',
+      } as const;
+    if (index >= 0 && !busy && !visibleEntries.length)
+      return { icon: FolderOpen, message: t('emptyDirectory') } as const;
+  });
+
+  const statusOffset = $derived(status ? statusHeight : 0);
+
   async function load(
     destination: string,
-    mode: 'push' | 'refresh' | 'more' | 'history' = 'push',
+    mode: 'push' | 'refresh' | 'history' = 'push',
     nextIndex = index,
     resolveLink = false,
   ) {
+    if (!node.online || !workspace.owner) return;
     controller?.abort();
+    patchController?.abort();
     const request = new AbortController();
     controller = request;
     busy = true;
-    error = '';
-    serviceFailed = false;
-    retryMode = null;
+    loadFailure = undefined;
     const initial = index < 0 && !destination;
+    const keepRows = mode === 'refresh' && entries.length > 0;
     if (resolveLink) pendingDirectoryLink = destination;
     else if (destination !== path) pendingDirectoryLink = '';
     const resolving = !!destination && destination === pendingDirectoryLink;
     if (mode === 'push' || mode === 'history') {
       if (destination !== path) {
+        if (scroller) scroller.scrollTop = 0;
         entries = [];
-        cursor = '';
-        files = directories = 0;
         selection = [];
         contextEntry = null;
         anchor = '';
@@ -176,79 +219,75 @@
         index = history.length - 1;
       }
     }
-    let next = mode === 'more' ? cursor : '';
-    const known = new Set(next ? entries.map((entry) => entry.path) : []);
+    const arrived: FileEntry[] = [];
+    let pendingUpdate: ReturnType<typeof setTimeout> | undefined;
     try {
-      if (resolving) {
-        const owner = await manager.session();
-        const entry = await fileJSON<FileEntry>(
-          `nodes/${node.id}/resolve?${new URLSearchParams({ path: destination })}`,
-          { signal: request.signal },
+      const owner = await workspace.session();
+      request.signal.throwIfAborted();
+      await listDirectory(
+        node.id,
+        destination,
+        initial,
+        resolving,
+        {
           owner,
-        );
-        if (request.signal.aborted) return;
-        if (entry.type !== 'directory') throw new Error(t('notDirectory'));
-        pendingDirectoryLink = '';
-        destination = entry.path;
-        path = address = destination;
-        history[index] = destination;
-      }
-      const owner = await manager.session();
-      do {
-        const params = new URLSearchParams({
-          path: destination,
-          hidden: String(hidden),
-          fields: 'size,mtime,mode,owner,group',
-          limit: '200',
-          cursor: next,
-        });
-        if (initial && !next) params.set('initial', 'true');
-        const page = await fileJSON<FileListing>(
-          `nodes/${node.id}/files?${params}`,
-          { signal: request.signal },
-          owner,
-        );
-        if (request.signal.aborted) return;
-        const added = page.entries.filter((entry) => {
-          if (known.has(entry.path)) return false;
-          known.add(entry.path);
-          return true;
-        });
-        if (next) entries = [...entries, ...added];
-        else {
-          entries = added;
-          destination = path = address = page.path;
-          if (index < 0) index = 0;
-          history[index] = page.path;
-          anchor = '';
-        }
-        next = cursor = page.next_cursor;
-        files = page.file_count;
-        directories = page.directory_count;
-      } while (next);
-      selection = selection.filter((entry) => known.has(entry));
+          signal: request.signal,
+          onStart(meta) {
+            if (request.signal.aborted) return;
+            pendingDirectoryLink = '';
+            path = meta.path ?? '';
+            if (address === destination) address = path;
+            if (index < 0) index = 0;
+            history[index] = path;
+            if (!keepRows) {
+              entries = [];
+              anchor = '';
+            }
+          },
+        },
+        (chunk) => {
+          if (request.signal.aborted) return;
+          arrived.push(...chunk);
+          if (!keepRows && pendingUpdate === undefined)
+            pendingUpdate = setTimeout(
+              () => {
+                pendingUpdate = undefined;
+                if (!request.signal.aborted) entries = arrived.slice();
+              },
+              entries.length ? 75 : 0,
+            );
+        },
+      );
+      if (request.signal.aborted) return;
+      await applyRows(arrived, request.signal, keepRows);
     } catch (failure) {
       if (!request.signal.aborted) {
-        error = (failure as Error).message;
-        serviceFailed =
-          failure instanceof TypeError ||
-          !manager.owner ||
-          (failure instanceof FileError &&
-            ['node_unavailable', 'node_offline'].includes(failure.code));
-        if (next)
-          retryMode =
-            failure instanceof FileError && failure.code === 'invalid_cursor'
-              ? 'refresh'
-              : 'more';
+        const code = failure instanceof FileError ? failure.code : undefined;
+        loadFailure =
+          code === 'node_offline'
+            ? { kind: 'offline' }
+            : !workspace.owner || code === 'node_unavailable'
+              ? { kind: 'connection' }
+              : { kind: 'directory', message: (failure as Error).message };
       }
     } finally {
+      clearTimeout(pendingUpdate);
       if (controller === request) busy = false;
     }
   }
-  function select(entry: FileEntry, event: MouseEvent) {
+  function select(
+    entry: FileEntry,
+    event: Pick<MouseEvent, 'shiftKey' | 'metaKey' | 'ctrlKey'>,
+  ) {
+    scroller.querySelector('table')?.focus({ preventScroll: true });
     if (event.shiftKey && anchor) {
       const a = visibleEntries.findIndex((e) => e.path === anchor),
         b = visibleEntries.indexOf(entry);
+      if (a < 0) {
+        selection = [entry.path];
+        anchor = entry.path;
+        return;
+      }
       selection = visibleEntries
         .slice(Math.min(a, b), Math.max(a, b) + 1)
         .map((e) => e.path);
@@ -265,10 +304,10 @@
   async function resolveEntry(entry: FileEntry) {
     return entry.type === 'directory'
       ? entry
-      : fileJSON<FileEntry>(
-          `nodes/${node.id}/resolve?${new URLSearchParams({ path: entry.path })}`,
-          {},
-          await manager.session(),
+      : fileMetadata<FileEntry>(
+          node.id,
+          { op: 'resolve', path: entry.path },
+          await workspace.session(),
         );
   }
   async function resolveDirectory(entry: FileEntry) {
@@ -298,18 +337,18 @@
         ? [contextEntry.path]
         : [];
   }
-  function openLinkDialog(edit: boolean) {
-    const source = edit ? contextItems[0].path : undefined;
+  function openLinkDialog(source?: string) {
     linkDialog = {
       source,
       directory: source ? parentPath(source, windows) : path,
     };
   }
   async function loadLink(source: string, signal: AbortSignal) {
-    const link = await fileJSON<FileLink>(
-      `nodes/${node.id}/links?${new URLSearchParams({ path: source })}`,
-      { signal },
-      await manager.session(),
+    const link = await fileMetadata<FileLink>(
+      node.id,
+      { op: 'link.get', path: source },
+      await workspace.session(),
+      signal,
     );
     if (!signal.aborted && link.hard)
       entries = entries.map((entry) =>
@@ -326,51 +365,176 @@
     link: FileLink | null,
   ) {
     if (
-      !name ||
-      name === '.' ||
-      name === '..' ||
-      name.includes('/') ||
-      (windows && name.includes('\\'))
-    )
-      throw new Error(t('invalidFileName'));
-    if (
       link?.kind === 'shortcut' &&
       !hard &&
       !name.toLowerCase().endsWith('.lnk')
     )
       name += '.lnk';
     const destination = remoteJoin(linkDialog!.directory, name, windows);
-    const result = await fileJSON<{ path: string }>(
-      `nodes/${node.id}/links`,
+    await fileMetadata(
+      node.id,
       {
-        method: link ? 'PUT' : 'POST',
-        body: JSON.stringify({
-          path: link?.path || destination,
-          destination,
-          target,
-          hard,
-        }),
+        op: link ? 'link.edit' : 'link.create',
+        path: link?.path || destination,
+        destination,
+        target,
+        hard,
       },
-      await manager.session(),
+      await workspace.session(),
     );
-    if (link && link.path !== result.path) onrenamed(link.path, result.path);
   }
   function refresh() {
     void load(path, 'refresh');
   }
-  async function copyPaths() {
-    try {
-      await copyText(
-        (contextItems.length ? contextItems.map((e) => e.path) : [path]).join(
-          '\n',
-        ),
-      );
-    } catch (failure) {
-      onerror((failure as Error).message);
+  async function applyRows(
+    rows: FileEntry[],
+    signal: AbortSignal,
+    preserve = true,
+    moved = new Set<string>(),
+  ) {
+    const top = scroller?.scrollTop ?? 0;
+    const start = Math.floor((top - statusOffset) / rowHeight) - 1;
+    const first = visibleEntries[start];
+    entries = rows;
+    if (selection.length || contextEntry) {
+      const byPath = new Map(rows.map((entry) => [entry.path, entry]));
+      selection = selection.filter((entry) => byPath.has(entry));
+      if (contextEntry) contextEntry = byPath.get(contextEntry.path) ?? null;
+    }
+    if (!preserve || !top || !first || moved.has(first.path)) return;
+    const next = visibleEntries.findIndex((entry) => entry.path === first.path);
+    if (next < 0) return;
+    await tick();
+    if (!signal.aborted && scroller) {
+      scroller.scrollTop = top + (next - start) * rowHeight;
+      scrollTop = scroller.scrollTop;
     }
   }
-  function removeFiles() {
-    const items = [...contextItems];
+  function queueChange(change: FileChange) {
+    const directory = redirect ?? path;
+    function mark(file: string, remove = false) {
+      const parent = parentPath(file, windows);
+      if (parent === directory) changedRows.set(file, remove);
+      else if (parent && parentPath(parent, windows) === directory)
+        changedRows.set(parent, false);
+    }
+    switch (change.kind) {
+      case 'invalidate':
+        invalid = true;
+        break;
+      case 'permissions':
+        if (change.recursive && pathWithin(directory, change.path, windows))
+          invalid = true;
+        else mark(change.path);
+        break;
+      case 'rename':
+        if (pathWithin(directory, change.path, windows)) {
+          redirect = change.destination + directory.slice(change.path.length);
+        } else {
+          if (parentPath(change.destination, windows) === directory)
+            selection = selection.map((file) =>
+              file === change.path ? change.destination : file,
+            );
+          mark(change.path, true);
+          mark(change.destination);
+        }
+        break;
+      case 'remove':
+        if (pathWithin(directory, change.path, windows))
+          redirect = parentPath(change.path, windows);
+        else mark(change.path, true);
+        break;
+      default:
+        mark(change.path);
+    }
+  }
+  async function applyChanges() {
+    patchTimer = undefined;
+    if (
+      !active ||
+      !node.online ||
+      !workspace.owner ||
+      reconnecting ||
+      busy ||
+      updating
+    )
+      return;
+    if (redirect !== undefined) {
+      const directory = redirect;
+      redirect = undefined;
+      invalid = false;
+      changedRows.clear();
+      await load(directory);
+      return;
+    }
+    if (invalid) {
+      invalid = false;
+      changedRows.clear();
+      await load(path, 'refresh');
+      return;
+    }
+    const batch = [...changedRows].slice(0, 8);
+    for (const [file] of batch) changedRows.delete(file);
+    const directory = path;
+    const changes = batch.filter(
+      ([file]) => parentPath(file, windows) === directory,
+    );
+    if (!changes.length) return;
+    const request = new AbortController();
+    patchController = request;
+    updating = true;
+    try {
+      const owner = await workspace.session();
+      const results = await Promise.allSettled(
+        changes.map(([file, remove]) =>
+          remove
+            ? null
+            : fileMetadata<FileEntry>(
+                node.id,
+                { op: 'stat', path: file },
+                owner,
+                request.signal,
+              ),
+        ),
+      );
+      if (request.signal.aborted || path !== directory) return;
+      const rows = new Map(entries.map((entry) => [entry.path, entry]));
+      results.forEach((result, index) => {
+        const file = changes[index][0];
+        if (result.status === 'fulfilled') {
+          if (result.value) rows.set(file, result.value);
+          else rows.delete(file);
+        } else if (
+          result.reason instanceof FileError &&
+          result.reason.status === 404
+        ) {
+          rows.delete(file);
+        } else onerror((result.reason as Error).message);
+      });
+      await applyRows(
+        [...rows.values()],
+        request.signal,
+        true,
+        new Set(changes.map(([file]) => file)),
+      );
+    } catch (failure) {
+      if (!request.signal.aborted) onerror((failure as Error).message);
+    } finally {
+      patchController = undefined;
+      updating = false;
+    }
+  }
+  async function copyPaths(items: FileEntry[]) {
+    try {
+      await copyText(
+        (items.length ? items.map((e) => e.path) : [path]).join('\n'),
+      );
+      notify(t('copied'), 'success');
+    } catch {
+      onerror(t('copyFailed'));
+    }
+  }
+  function removeFiles(items: FileEntry[]) {
     if (!items.length) return;
     onrequestconfirm({
       title: 'deleteFiles',
@@ -379,27 +543,25 @@
       detail: items.map((e) => e.path).join('\n'),
       danger: true,
       action: async () => {
-        const removed: string[] = [],
-          failures: string[] = [];
-        for (const entry of items)
-          try {
-            await fileJSON(
-              `nodes/${node.id}/file?${new URLSearchParams({ path: entry.path, recursive: String(entry.type === 'directory') })}`,
-              { method: 'DELETE' },
-              await manager.session(),
-            );
-            removed.push(entry.path);
-          } catch (failure) {
-            failures.push(`${entry.name}: ${(failure as Error).message}`);
-          }
-        onremoved(removed);
+        const results = await fileBatch(
+          node.id,
+          'remove',
+          items.map((entry) => ({
+            path: entry.path,
+            recursive: entry.type === 'directory',
+          })),
+          await workspace.session(),
+        );
+        const failures = results
+          .filter((r) => r.failure)
+          .map((r) => r.path + ': ' + r.failure!.error);
         if (failures.length) onerror(failures.join('\n'));
       },
     });
   }
-  function download() {
-    const regular = contextItems.filter((e) => e.type === 'file'),
-      unsupported = contextItems.filter((e) => e.type !== 'file');
+  function download(items: FileEntry[]) {
+    const regular = items.filter((e) => e.type === 'file'),
+      unsupported = items.filter((e) => e.type !== 'file');
     if (unsupported.length)
       onrequestconfirm({
         title: 'download',
@@ -414,82 +576,161 @@
         .catch((failure) => onerror(failure.message));
   }
   async function save(name: string) {
-    if (
-      !name ||
-      name === '.' ||
-      name === '..' ||
-      name.includes('/') ||
-      (windows && name.includes('\\'))
-    )
-      throw new Error(t('invalidFileName'));
     const request = dialog!;
     const destination = remoteJoin(request.target, name, windows);
+    const owner = await workspace.session();
     if (request.kind === 'rename') {
-      const result = await fileJSON<{ path: string }>(
-        `nodes/${node.id}/files/rename`,
+      await fileMetadata(
+        node.id,
+        { op: 'rename', path: request.entry!.path, destination },
+        owner,
+      );
+    } else {
+      await fileMetadata(
+        node.id,
         {
-          method: 'POST',
-          body: JSON.stringify({ path: request.entry!.path, destination }),
+          op: request.kind === 'newFile' ? 'create' : 'mkdir',
+          path: destination,
         },
-        await manager.session(),
+        owner,
       );
-      onrenamed(request.entry!.path, result.path);
-    } else
-      await fileJSON(
-        `nodes/${node.id}/${request.kind === 'newFile' ? 'files' : 'directories'}`,
-        { method: 'POST', body: JSON.stringify({ path: destination }) },
-        await manager.session(),
-      );
+    }
   }
-  function setClipboard(cut: boolean) {
+  function setClipboard(cut: boolean, items: FileEntry[]) {
     clipboard.nodeID = node.id;
     clipboard.cut = cut;
-    clipboard.entries = contextItems.map((entry) => ({ ...entry }));
+    clipboard.entries = items.map((entry) => ({ ...entry }));
   }
   async function transfer(items: FileEntry[], target: FileEntry, cut: boolean) {
     if (operating) return;
     operating = true;
-    let destination: string;
     try {
-      destination = await resolveDirectory(target);
-    } catch (failure) {
-      operating = false;
-      onerror((failure as Error).message);
-      return;
-    }
-    const failures: string[] = [],
-      moved: string[] = [];
-    for (const entry of items) {
-      const to = remoteJoin(destination, entry.name, windows);
-      try {
-        const result = await fileJSON<{ path: string }>(
-          `nodes/${node.id}/files/${cut ? 'rename' : 'copy'}`,
-          {
-            method: 'POST',
-            body: JSON.stringify({ path: entry.path, destination: to }),
-          },
-          await manager.session(),
-        );
-        if (cut) {
-          onrenamed(entry.path, result.path);
-          moved.push(entry.path);
-        }
-      } catch (failure) {
-        failures.push(`${entry.name}: ${(failure as Error).message}`);
-      }
-    }
-    if (cut && clipboard.nodeID === node.id)
-      clipboard.entries = clipboard.entries.filter(
-        (entry) => !moved.includes(entry.path),
+      const destination = await resolveDirectory(target);
+      const results = await fileBatch(
+        node.id,
+        cut ? 'rename' : 'copy',
+        items.map((entry) => ({
+          path: entry.path,
+          destination: remoteJoin(destination, entry.name, windows),
+        })),
+        await workspace.session(),
+        { keepBoth: !cut },
       );
-    operating = false;
-    if (failures.length) onerror(failures.join('\n'));
+      const failures = results
+        .filter((r) => r.failure)
+        .map((r) => r.path + ': ' + r.failure!.error);
+      if (failures.length) onerror(failures.join('\n'));
+    } catch (failure) {
+      onerror((failure as Error).message);
+    } finally {
+      operating = false;
+    }
   }
   function sorting(field: string) {
-    order = sort === field && order === 'asc' ? 'desc' : 'asc';
-    sort = field;
-    localStorage.setItem('probex.files-sort', sort);
-    localStorage.setItem('probex.files-order', order);
+    changeView({
+      sort: field,
+      order: sort === field && order === 'asc' ? 'desc' : 'asc',
+    });
+  }
+  function changeView(changes: Partial<BrowserSettings['files']>) {
+    void saveSettings({ browser: { files: changes } }).catch((failure: Error) =>
+      onerror(failure.message),
+    );
+  }
+  function fileActions(items: FileEntry[], destination: FileEntry): Actions {
+    const actions: Actions = { searchFiles: () => void fileSearch.search() };
+    if (visibleEntries.length)
+      actions.selectFiles = () => {
+        selection =
+          selected.length === visibleEntries.length
+            ? []
+            : visibleEntries.map((entry) => entry.path);
+        anchor = selection.at(-1) || '';
+      };
+    if (!node.online || operating) return actions;
+    if (!busy) actions.refreshFiles = refresh;
+    if (path) {
+      actions.parentDirectory = () => void load(parentPath(path, windows));
+      actions.newFile = () => (dialog = { kind: 'newFile', target: path });
+      actions.newDirectory = () =>
+        (dialog = { kind: 'newDirectory', target: path });
+      actions.createLink = () => openLinkDialog();
+      actions.uploadFiles = () => uploadPicker.choose(path, 'files');
+      actions.uploadFolder = () => uploadPicker.choose(path, 'folder');
+    }
+    if (path && clipboard.nodeID === node.id && clipboard.entries.length)
+      actions.pasteFiles = () =>
+        void transfer([...clipboard.entries], destination, clipboard.cut);
+    if (items.length) {
+      actions.cutFiles = () => setClipboard(true, items);
+      actions.copyFiles = () => setClipboard(false, items);
+      actions.copyPath = () => void copyPaths(items);
+      actions.downloadFiles = () => download(items);
+      actions.deleteFiles = () => removeFiles(items);
+    }
+    if (items.length === 1) {
+      const entry = items[0];
+      actions.openFile = () => open(entry);
+      actions.renameFile = () =>
+        (dialog = {
+          kind: 'rename',
+          target: parentPath(entry.path, windows),
+          entry,
+        });
+      if (entry.link_kind || (windows && entry.type === 'file'))
+        actions.editLink = () => openLinkDialog(entry.path);
+      actions.managePermissions = () => (permissionEntry = entry);
+    }
+    return actions;
+  }
+  const fileShortcuts = shortcutsFor(
+    'files',
+    () => browserSettings.shortcuts,
+    (event) => {
+      const row = (event.target as Element).closest<HTMLTableRowElement>(
+        'tr[data-file-path]',
+      );
+      const focused = row?.hasAttribute('data-parent')
+        ? {
+            name: '..',
+            type: 'directory' as const,
+            path: parentPath(path, windows),
+          }
+        : visibleEntries.find((entry) => entry.path === row?.dataset.filePath);
+      const items =
+        focused && !selectedPaths.has(focused.path) ? [focused] : selected;
+      return fileActions(items, { name: '', type: 'directory', path });
+    },
+  );
+  function listKeydown(event: KeyboardEvent) {
+    if (
+      !active ||
+      (event.target as Element).closest('.file-sort, .file-status-row') ||
+      fileShortcuts(event) ||
+      event.defaultPrevented ||
+      event.isComposing ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey
+    )
+      return;
+    const step =
+      event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0;
+    if (!step || !visibleEntries.length) return;
+    event.preventDefault();
+    const previous = visibleEntries.findIndex((entry) => entry.path === anchor);
+    const next = Math.max(
+      0,
+      Math.min(visibleEntries.length - 1, previous + step),
+    );
+    select(visibleEntries[next], event);
+    const header = scroller
+      .querySelector('thead')!
+      .getBoundingClientRect().height;
+    const top = header + statusOffset + (next + 1) * rowHeight;
+    if (top < scroller.scrollTop + header) scroller.scrollTop = top - header;
+    else if (top + rowHeight > scroller.scrollTop + viewport)
+      scroller.scrollTop = top + rowHeight - viewport;
   }
   async function uploadOperation(
     action: (signal: AbortSignal) => Promise<void>,
@@ -513,11 +754,30 @@
     replace: boolean,
     signal: AbortSignal,
   ) {
-    await createUploadDirectories(node.id, plan, windows, signal);
+    const created = await createUploadDirectories(
+      node.id,
+      plan,
+      windows,
+      signal,
+    );
     signal.throwIfAborted();
-    const files = replace
-      ? plan.files
-      : plan.files.filter((file) => !file.overwrite);
+    const failed = created.filter((row) => row.failure);
+    if (failed.length)
+      notify(
+        failed.map((row) => row.path + ': ' + row.failure!.error).join('\n'),
+        'warning',
+      );
+    const failedParents = new Set(failed.map((row) => row.path));
+    const files = plan.files.filter((file) => {
+      if (!replace && file.overwrite) return false;
+      let parent = file.relative;
+      while (parent.includes('/')) {
+        parent = parent.slice(0, parent.lastIndexOf('/'));
+        if (failedParents.has(remoteJoin(plan.target, parent, windows)))
+          return false;
+      }
+      return true;
+    });
     if (files.length) await manager.enqueue(node, plan.target, files);
   }
   function prepareUpload(
@@ -532,12 +792,13 @@
         node.id,
         picked,
         windows,
-        await manager.session(),
+        await workspace.session(),
         signal,
       );
       signal.throwIfAborted();
-      if (plan.conflicts.length) uploadPlan = plan;
-      else await startUpload(plan, false, signal);
+      const policy = browserSettings.transfers.conflict;
+      if (plan.conflicts.length && policy === 'ask') uploadPlan = plan;
+      else await startUpload(plan, policy === 'replace', signal);
     });
   }
   function upload(items: DataTransferItem[], target: FileEntry) {
@@ -550,23 +811,58 @@
     });
   }
   async function reconnect() {
-    if (reconnecting) return;
+    if (reconnecting || busy) return;
     reconnecting = true;
     try {
-      await manager.connect();
-      await load(path, 'refresh');
-    } catch (failure) {
-      error = (failure as Error).message;
-      serviceFailed = true;
+      await workspace.connect();
+      if (!node.online || loadFailure?.kind === 'offline')
+        await onrefreshnode();
+      if (node.online) {
+        invalid = false;
+        await load(path, 'refresh');
+      }
+    } catch {
+      loadFailure = { kind: 'connection' };
     } finally {
       reconnecting = false;
     }
   }
+  let subscribed = false;
+  $effect(() =>
+    workspace.subscribe({ topic: 'files' }, (event) => {
+      if (event.type === 'subscribed') {
+        if (subscribed) invalid = true;
+        subscribed = true;
+      } else if (event.node_id === node.id) {
+        for (const change of event.changes ?? []) queueChange(change);
+      }
+    }),
+  );
+  $effect(() => {
+    if (
+      !active ||
+      !node.online ||
+      !workspace.owner ||
+      reconnecting ||
+      busy ||
+      updating
+    )
+      return;
+    if (redirect === undefined && !invalid && !changedRows.size) return;
+    if (patchTimer === undefined)
+      patchTimer = setTimeout(() => void applyChanges(), 60);
+  });
   $effect(() => {
     if (!active) return;
+    if (!node.online || !workspace.owner) {
+      opened = false;
+      return;
+    }
     if (!opened) {
       opened = true;
-      untrack(() => void load(path));
+      untrack(() => {
+        if (!reconnecting && !invalid) void load(path, 'refresh');
+      });
     }
     return () => {
       if (busy) opened = false;
@@ -574,6 +870,27 @@
     };
   });
 </script>
+
+{#snippet statusContent()}
+  {#if status}
+    <EditorEmptyState
+      icon={status.icon}
+      message={status.message}
+      role={status.tone === 'error' ? 'alert' : 'status'}
+      tone={status.tone}
+    >
+      {#if status.action}
+        <button
+          class="quiet-button"
+          disabled={busy || reconnecting}
+          onclick={status.action === 'retryLoad' ? refresh : reconnect}
+        >
+          {#if reconnecting}<PendingLabel />{:else}{t(status.action)}{/if}
+        </button>
+      {/if}
+    </EditorEmptyState>
+  {/if}
+{/snippet}
 
 <div class="file-browser">
   <div class="file-navigation">
@@ -584,7 +901,7 @@
       disabled={index <= 0 || !node.online}
       onclick={() => load(history[index - 1], 'history', index - 1)}
     >
-      <ArrowLeft size={15} />
+      <ChevronLeft size={15} aria-hidden="true" />
     </button><button
       class="icon-button"
       aria-label={t('forwardDirectory')}
@@ -592,7 +909,7 @@
       disabled={index >= history.length - 1 || !node.online}
       onclick={() => load(history[index + 1], 'history', index + 1)}
     >
-      <ArrowRight size={15} />
+      <ChevronRight size={15} aria-hidden="true" />
     </button><button
       class="icon-button"
       aria-label={t('refresh')}
@@ -617,6 +934,7 @@
       />
     </form>
     <SearchPopover
+      bind:this={fileSearch}
       label={t('searchFiles')}
       bind:value={query}
       onquery={() => {
@@ -631,17 +949,13 @@
         aria-label={t('fileOptions')}
         title={t('fileOptions')}
       >
-        <MoreHorizontal size={15} />
+        <ListChecks size={15} aria-hidden="true" />
       </DropdownMenu.Trigger><DropdownMenu.Portal>
         <DropdownMenu.Content class="menu" align="end" sideOffset={6}>
           <DropdownMenu.CheckboxItem
             class="menu-item"
             checked={hidden}
-            onCheckedChange={(value) => {
-              hidden = value;
-              localStorage.setItem('probex.files-hidden', String(hidden));
-              refresh();
-            }}
+            onCheckedChange={(value) => changeView({ hidden: value })}
           >
             <span class="check-slot">
               {#if hidden}<Check size={14} />{/if}
@@ -649,18 +963,15 @@
           </DropdownMenu.CheckboxItem><DropdownMenu.Separator
             class="menu-separator"
           />
-          {#each Object.entries(columnLabels) as [key, label]}<DropdownMenu.CheckboxItem
+          {#each Object.entries(fileColumns) as [key, label]}<DropdownMenu.CheckboxItem
               class="menu-item"
               checked={columns.includes(key)}
-              onCheckedChange={(value) => {
-                columns = value
-                  ? [...columns, key]
-                  : columns.filter((c) => c !== key);
-                localStorage.setItem(
-                  'probex.file-columns',
-                  JSON.stringify(columns),
-                );
-              }}
+              onCheckedChange={(value) =>
+                changeView({
+                  columns: value
+                    ? [...columns, key]
+                    : columns.filter((column) => column !== key),
+                })}
             >
               <span class="check-slot">
                 {#if columns.includes(key)}<Check size={14} />{/if}
@@ -669,34 +980,19 @@
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
     </DropdownMenu.Root>
-    {#if busy || loadingFiles || reconnecting}
-      <div
-        class="file-navigation-progress"
-        role="progressbar"
-        aria-label={t('loading')}
-      >
-        <span></span>
-      </div>
-    {/if}
   </div>
-  {#if serviceFailed || !node.online}<div
-      class="file-service-error"
-      role="alert"
-    >
-      <CircleAlert size={22} /><strong>{t('fileServiceFailed')}</strong>
-      <button
-        class="quiet-button"
-        disabled={busy || reconnecting}
-        onclick={reconnect}
-      >
-        {#if reconnecting}<PendingLabel />{:else}{t('reconnect')}{/if}
-      </button>
-    </div>{/if}
+
   <ContextMenu.Root>
     <ContextMenu.Trigger class="files-context" oncontextmenu={context}>
       <div
         class="file-list-scroll"
+        bind:this={scroller}
+        bind:clientHeight={viewport}
+        onscroll={(event) => (scrollTop = event.currentTarget.scrollTop)}
         use:selectRows={{
+          entries: visibleEntries,
+          rowHeight,
+          statusOffset,
           disabled: !node.online || operating,
           selection,
           onchange: (paths) => {
@@ -707,70 +1003,39 @@
       >
         <FileList
           entries={visibleEntries}
+          {viewport}
+          {scrollTop}
+          {rowHeight}
+          status={status ? statusContent : undefined}
+          bind:statusHeight
           {path}
           {windows}
           nodeID={node.id}
           {columns}
-          {selection}
+          selection={selectedPaths}
           {sort}
           {order}
           disabled={!node.online || operating}
           onselect={select}
+          onkeydown={listKeydown}
           onopen={open}
           onsort={sorting}
           onmove={(items, destination) =>
             void transfer(items, destination, true)}
           onupload={upload}
         />
-        {#if !visibleEntries.length && !busy && !error}<div class="file-empty">
-            {t('emptyDirectory')}
-          </div>{/if}
       </div>
     </ContextMenu.Trigger>
-    <FileActions
-      count={contextItems.length}
-      online={node.online && !operating}
-      directory={!!path}
-      canPaste={clipboard.nodeID === node.id && clipboard.entries.length > 0}
-      canEditLink={contextItems.length === 1 &&
-        (!!contextItems[0].link_kind ||
-          (windows && contextItems[0].type === 'file'))}
-      onlink={openLinkDialog}
-      onopen={() => open(contextItems[0])}
-      oncut={() => setClipboard(true)}
-      oncopy={() => setClipboard(false)}
-      onpaste={() =>
-        void transfer([...clipboard.entries], target, clipboard.cut)}
-      onnew={(kind) => (dialog = { kind, target: path })}
-      onupload={(kind) => uploadPicker.choose(path, kind)}
-      onrename={() =>
-        (dialog = {
-          kind: 'rename',
-          target: parentPath(contextItems[0].path, windows),
-          entry: contextItems[0],
-        })}
-      onpath={copyPaths}
-      ondownload={download}
-      ondelete={removeFiles}
-    />
+    <FileActions actions={fileActions(contextItems, target)} />
   </ContextMenu.Root>
-  {#if error}<div class="file-error" role="alert">
-      <CircleAlert size={14} aria-hidden="true" />
-      <span>{t('directoryLoadFailed')} · {error}</span>
-      {#if retryMode}
-        <button class="quiet-button" onclick={() => load(path, retryMode!)}>
-          {t('retryLoad')}
-        </button>
-      {/if}
-    </div>{/if}
   <footer class="file-counts">
     {t('totalEntries')}
     {visibleDirectories + visibleFiles} · {t('totalDirectories')}
     {visibleDirectories} · {t('totalFiles')}
     {visibleFiles}
-    {#if cursor}<span role="status">
+    {#if busy}<span role="status">
         {t('directoryEntriesLoaded')}
-        {entries.length} / {directories + files}
+        {entries.length}
       </span>{/if}
     {#if operating}<span class="file-operation-status" role="status">
         <PendingLabel />
@@ -801,6 +1066,7 @@
     title={dialog.kind}
     initial={dialog.entry?.name || ''}
     target={dialog.target}
+    {windows}
     onsave={save}
     onclose={() => (dialog = null)}
   />{/if}
@@ -812,3 +1078,12 @@
     onsave={saveLink}
     onclose={() => (linkDialog = null)}
   />{/if}
+{#if permissionEntry}
+  <FilePermissionsDialog
+    {windows}
+    entry={permissionEntry}
+    node={node.id}
+    session={workspace.session}
+    onclose={() => (permissionEntry = null)}
+  />
+{/if}

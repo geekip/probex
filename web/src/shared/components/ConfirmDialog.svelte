@@ -5,14 +5,16 @@
     title: Message;
     description: Message;
     confirmLabel: Message;
-    detail?: string;
+    detail?: string | (() => string);
     danger?: boolean;
     action: () => void | Promise<void>;
+    secondary?: { label: Message; action: () => void };
   };
 </script>
 
 <script lang="ts">
   import PendingLabel from '@/shared/components/PendingLabel.svelte';
+  import Feedback from '@/shared/components/Feedback.svelte';
   import { AlertDialog } from 'bits-ui';
   import { t } from '@/shared/settings.svelte';
 
@@ -21,13 +23,17 @@
   let open = $state(true);
   let busy = $state(false);
   let error = $state('');
+  const detail = $derived(
+    typeof request.detail === 'function' ? request.detail() : request.detail,
+  );
+  const secondary = $derived(request.secondary);
 
-  async function runAction() {
+  async function runAction(action: Confirmation['action']) {
     if (busy) return;
     busy = true;
     error = '';
     try {
-      await request.action();
+      await action();
       onclose();
     } catch (failure) {
       error = (failure as Error).message;
@@ -58,18 +64,25 @@
       <AlertDialog.Description class="dialog-description">
         {t(request.description)}
       </AlertDialog.Description>
-      {#if request.detail}<p class="confirmation-detail">
-          {request.detail}
+      {#if detail}<p class="confirmation-detail">
+          {detail}
         </p>{/if}
-      {#if error}<p class="inline-error" role="alert">{error}</p>{/if}
+      <Feedback message={error} />
       <div class="dialog-actions">
         <AlertDialog.Cancel class="quiet-button" disabled={busy}>
           {t('cancel')}
         </AlertDialog.Cancel>
+        {#if secondary}<button
+            class="quiet-button"
+            disabled={busy}
+            onclick={() => runAction(secondary.action)}
+          >
+            {t(secondary.label)}
+          </button>{/if}
         <button
           class={`primary-button ${request.danger ? 'danger-button' : ''}`}
           disabled={busy}
-          onclick={runAction}
+          onclick={() => runAction(request.action)}
         >
           {#if busy}<PendingLabel />{:else}{t(request.confirmLabel)}{/if}
         </button>

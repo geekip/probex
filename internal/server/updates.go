@@ -13,13 +13,14 @@ type updateRequest struct {
 }
 
 type updateHub struct {
-	mu     sync.Mutex
-	owners map[*fileOwner]map[updateScope]bool
+	commands map[string]chan struct{}
+	mu       sync.Mutex
+	owners   map[*fileOwner]map[updateScope]bool
 }
 
 func (s *Server) validUpdateScope(scope updateScope) bool {
 	switch scope.Topic {
-	case "nodes":
+	case "nodes", "files", "settings":
 		return scope.NodeID == ""
 	case "commands", "forwards":
 		return s.nodeEnabled(scope.NodeID)
@@ -47,6 +48,14 @@ func (s *Server) publishChange(scope updateScope, event fileEvent) {
 	hub := &s.updates
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
+	if scope.Topic == "commands" {
+		if ch := hub.commands[event.ID]; ch != nil {
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+		}
+	}
 	for owner, scopes := range hub.owners {
 		if scopes[scope] {
 			queueUpdate(owner, event)

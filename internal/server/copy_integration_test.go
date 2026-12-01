@@ -2,16 +2,20 @@ package server_test
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
+	"probex/internal/files"
+	"probex/internal/protocol"
 	"probex/internal/server"
 	"strings"
 	"testing"
+	"time"
 )
 
 func copyCLI(t *testing.T, f *fixture, args ...string) error {
 	t.Helper()
-	flags := []string{"cp", "--server", f.http.URL, "--admin-token", f.admin}
+	flags := []string{"cp", "--server", f.http.NativeURL, "--password", f.admin}
 	return server.Main(append(flags, args...))
 }
 func expectContents(t *testing.T, path string, expected []byte) {
@@ -81,7 +85,8 @@ func TestCopyFilesDirectoriesMultiSourceAndOverwrite(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(project, "nested", "empty"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(project, "nested", "payload"), bytes.Repeat([]byte("content"), 1<<16), 0600); err != nil {
+	payload := bytes.Repeat([]byte("content"), files.UploadChunk/7+1)
+	if err := os.WriteFile(filepath.Join(project, "nested", "payload"), payload, 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(project, ".hidden"), nil, 0600); err != nil {
@@ -100,7 +105,7 @@ func TestCopyFilesDirectoriesMultiSourceAndOverwrite(t *testing.T) {
 	if err := copyCLI(t, f, "-r", node.ID+":"+filepath.Join(remote, "project"), result); err != nil {
 		t.Fatal(err)
 	}
-	expectContents(t, filepath.Join(result, "nested", "payload"), bytes.Repeat([]byte("content"), 1<<16))
+	expectContents(t, filepath.Join(result, "nested", "payload"), payload)
 	expectContents(t, filepath.Join(result, ".hidden"), nil)
 	if info, err := os.Stat(filepath.Join(result, "nested", "empty")); err != nil || !info.IsDir() {
 		t.Fatal(info, err)
@@ -112,7 +117,7 @@ func TestCopyFilesDirectoriesMultiSourceAndOverwrite(t *testing.T) {
 	if err := copyCLI(t, f, "-r", node.Name+":"+filepath.Join(remote, "project"), existing+"/"); err != nil {
 		t.Fatal(err)
 	}
-	expectContents(t, filepath.Join(existing, "project", "nested", "payload"), bytes.Repeat([]byte("content"), 1<<16))
+	expectContents(t, filepath.Join(existing, "project", "nested", "payload"), payload)
 	if info, err := os.Stat(filepath.Join(existing, "project", "nested", "empty")); err != nil || !info.IsDir() {
 		t.Fatal(info, err)
 	}
@@ -140,4 +145,58 @@ func TestCopyUnsupportedLinksReportedAndOtherFilesContinue(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(target, filepath.Base(source), "linked")); !os.IsNotExist(err) {
 		t.Fatal("symlink followed", err)
 	}
+}
+
+func TestCopyInterruptedUploadAndSessionOwnership(t *testing.T) {
+	f := newFixture(t, false)
+	f.startAgent()
+	node := f.node()
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	open := func() *protocol.NativeSession {
+		t.Helper()
+		raw, err := protocol.DialNative(ctx, f.http.NativeURL, nil, protocol.NativeHello{Purpose: "admin.file", Key: f.admin, NodeID: node.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn := protocol.NewNativeSession(raw)
+		t.Cleanup(func() { conn.Close() })
+		var hello protocol.Message
+		if err := conn.ReadJSON(ctx, &hello); err != nil || hello.Type != "welcome" || hello.ID != node.ID {
+			t.Fatal(hello, err)
+		}
+		return conn
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "destination")
+	if err := os.WriteFile(path, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	first := open()
+	begin := files.Request{Op: "upload.begin", Owner: "untrusted", Upload: &files.UploadRequest{Path: path, Size: files.UploadChunk, Overwrite: true}}
+	if err := first.WriteJSON(ctx, begin); err != nil {
+		t.Fatal(err)
+	}
+	var started files.Reply
+	if err := first.ReadJSON(ctx, &started); err != nil || started.Upload == nil {
+		t.Fatal(started, err)
+	}
+	id := started.Upload.ID
+	second := open()
+	if err := second.WriteJSON(ctx, files.Request{Op: "upload.cancel", ID: id, Owner: "untrusted"}); err != nil {
+		t.Fatal(err)
+	}
+	var reject files.Reply
+	if err := second.ReadJSON(ctx, &reject); err != nil || reject.Failure == nil {
+		t.Fatal("another copy connection cancelled an upload", reject, err)
+	}
+	if err := first.WriteJSON(ctx, files.Request{Op: "upload.write", ID: id, Length: files.UploadChunk}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.Write([]byte("partial")); err != nil {
+		t.Fatal(err)
+	}
+	first.Close()
+	noUploadTemps(t, dir)
+	expectContents(t, path, []byte("original"))
 }

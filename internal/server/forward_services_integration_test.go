@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"io"
 	"net"
-	"net/http/httptest"
 	"path/filepath"
 	"probex/internal/server"
 	"strconv"
@@ -83,7 +82,7 @@ func TestForwardNamedDualProtocolEdit(t *testing.T) {
 	body["protocol"] = "tcp+udp"
 	body["name"] = "Dual echo service"
 	var service server.Forward
-	f.request("POST", "/api/forwards", body, 201, &service)
+	f.rpc("forwards.create", "", "", body, 200, &service)
 	if service.Name != "Dual echo service" || service.Protocol != "tcp+udp" || service.Status != "ready" {
 		t.Fatal(service)
 	}
@@ -97,11 +96,11 @@ func TestForwardNamedDualProtocolEdit(t *testing.T) {
 	for _, network := range []string{"tcp", "udp", "tcp+udp"} {
 		conflict := forwardBody(node.ID, address, target)
 		conflict["protocol"] = network
-		f.request("POST", "/api/forwards", conflict, 409, nil)
+		f.rpc("forwards.create", "", "", conflict, 409, nil)
 	}
 	body["name"] = "Renamed dual service"
 	var updated server.Forward
-	f.request("PUT", "/api/forwards/"+service.ID, body, 200, &updated)
+	f.rpc("forwards.update", "", service.ID, body, 200, &updated)
 	if updated.ID != service.ID || updated.Name != "Renamed dual service" || !updated.CreatedAt.Equal(service.CreatedAt) {
 		t.Fatal(updated)
 	}
@@ -111,7 +110,7 @@ func TestForwardNamedDualProtocolEdit(t *testing.T) {
 	changed := forwardBody(node.ID, address2, target2)
 	changed["protocol"] = "tcp+udp"
 	changed["name"] = "Moved dual service"
-	f.request("PUT", "/api/forwards/"+service.ID, changed, 200, &updated)
+	f.rpc("forwards.update", "", service.ID, changed, 200, &updated)
 	if updated.ID != service.ID || updated.Status != "ready" {
 		t.Fatal(updated)
 	}
@@ -142,15 +141,15 @@ func TestForwardNamedDualProtocolEdit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.app, err = server.New(f.store, server.Config{AdminToken: f.admin})
+	f.app, err = server.New(f.store, server.Config{Password: f.admin})
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.http = httptest.NewServer(f.app.Handler())
+	f.http = startEndpoint(t, f.app, "127.0.0.1:0", nil)
 	f.startAgent()
 	f.node()
 	var restored []server.Forward
-	f.request("GET", "/api/forwards", nil, 200, &restored)
+	f.rpc("forwards.list", "", "", nil, 200, &restored)
 	if len(restored) != 1 || restored[0].ID != service.ID || restored[0].Name != "Moved dual service" || restored[0].Protocol != "tcp+udp" {
 		t.Fatal(restored)
 	}
@@ -161,7 +160,7 @@ func TestForwardNamedDualProtocolEdit(t *testing.T) {
 	}
 	// Removing UDP from the same service frees just that listener.
 	changed["protocol"] = "tcp"
-	f.request("PUT", "/api/forwards/"+service.ID, changed, 200, &updated)
+	f.rpc("forwards.update", "", service.ID, changed, 200, &updated)
 	newUDPAddr, _ := net.ResolveUDPAddr("udp", address2)
 	probeUDP, err = net.ListenUDP("udp", newUDPAddr)
 	if err != nil {
@@ -173,23 +172,23 @@ func TestForwardNamedDualProtocolEdit(t *testing.T) {
 	conflict := forwardBody(node.ID, address, target)
 	conflict["name"] = "Second service"
 	var second server.Forward
-	f.request("POST", "/api/forwards", conflict, 201, &second)
+	f.rpc("forwards.create", "", "", conflict, 200, &second)
 	changed["listen_addr"] = address
-	f.request("PUT", "/api/forwards/"+service.ID, changed, 409, nil)
+	f.rpc("forwards.update", "", service.ID, changed, 409, nil)
 	var list []server.Forward
-	f.request("GET", "/api/forwards?node_id="+node.ID, nil, 200, &list)
+	f.rpc("forwards.list", node.ID, "", nil, 200, &list)
 	for _, entry := range list {
 		if entry.ID == service.ID && entry.ListenAddr != address2 {
 			t.Fatal("failed edit changed configuration", entry)
 		}
 	}
-	f.request("DELETE", "/api/forwards/"+service.ID, nil, 200, nil)
+	f.rpc("forwards.remove", "", service.ID, nil, 200, nil)
 	probeTCP, err = net.Listen("tcp", address2)
 	if err != nil {
 		t.Fatal("deleted TCP listener retained", err)
 	}
 	probeTCP.Close()
-	f.request("PUT", "/api/forwards/999999", body, 404, nil)
+	f.rpc("forwards.update", "", "999999", body, 404, nil)
 }
 func TestForwardDualProtocolBindFailureReleasesOtherTransport(t *testing.T) {
 	f := newFixture(t, false)
@@ -205,7 +204,7 @@ func TestForwardDualProtocolBindFailureReleasesOtherTransport(t *testing.T) {
 	body := forwardBody(node.ID, address, target)
 	body["protocol"] = "tcp+udp"
 	body["name"] = "Occupied TCP service"
-	f.request("POST", "/api/forwards", body, 409, nil)
+	f.rpc("forwards.create", "", "", body, 409, nil)
 	udpAddr, _ := net.ResolveUDPAddr("udp", address)
 	probe, err := net.ListenUDP("udp", udpAddr)
 	if err != nil {
@@ -215,11 +214,10 @@ func TestForwardDualProtocolBindFailureReleasesOtherTransport(t *testing.T) {
 	currentAddress := freeForwardAddress(t)
 	current := forwardBody(node.ID, currentAddress, target)
 	var service server.Forward
-	f.request("POST", "/api/forwards", current, 201, &service)
-	edit := "/api/forwards/" + service.ID
+	f.rpc("forwards.create", "", "", current, 200, &service)
 	active := tcpEchoConnection(t, currentAddress)
 	tcpEchoMessage(t, active, "before failed edit")
-	f.request("PUT", edit, body, 409, nil)
+	f.rpc("forwards.update", "", service.ID, body, 409, nil)
 	tcpEchoMessage(t, active, "after failed edit")
 	// An occupied UDP port prevents adding UDP to an existing TCP mapping.
 	currentUDPAddr, _ := net.ResolveUDPAddr("udp", currentAddress)
@@ -229,15 +227,15 @@ func TestForwardDualProtocolBindFailureReleasesOtherTransport(t *testing.T) {
 	}
 	defer busyUDP.Close()
 	body["listen_addr"] = currentAddress
-	f.request("PUT", edit, body, 409, nil)
+	f.rpc("forwards.update", "", service.ID, body, 409, nil)
 	var list []server.Forward
-	f.request("GET", "/api/forwards", nil, 200, &list)
+	f.rpc("forwards.list", "", "", nil, 200, &list)
 	if len(list) != 1 || list[0] != service {
 		t.Fatal("failed save changed mappings", list)
 	}
 	tcpEchoMessage(t, active, "after failed protocol change")
 	busyUDP.Close()
-	f.request("PUT", edit, body, 200, &service)
+	f.rpc("forwards.update", "", service.ID, body, 200, &service)
 	tcpEchoMessage(t, tcpEchoConnection(t, currentAddress), "TCP after enabling UDP")
 	got, err := udpExchange(udpClient(t, currentAddress), []byte("UDP after enabling UDP"))
 	if err != nil || string(got) != "UDP after enabling UDP" {

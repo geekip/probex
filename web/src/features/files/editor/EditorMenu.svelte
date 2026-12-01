@@ -3,36 +3,36 @@
   import { Check, ChevronRight } from '@lucide/svelte';
   import type FileEditor from './FileEditor.svelte';
   import TextFormatMenu from './TextFormatMenu.svelte';
-  import { t } from '@/shared/settings.svelte';
+  import { language, t } from '@/shared/settings.svelte';
+  import { editorThemes } from '@/app/settings/palettes';
+  import type { Actions } from '@/app/settings/shortcuts';
+  import ShortcutHint from '@/shared/components/ShortcutHint.svelte';
   let {
     editor,
-    online,
-    canReload,
+    actions,
+    palette,
+    onpalette,
     pinned = $bindable(),
     maximized = $bindable(),
     showLineNumbers = $bindable(),
     wrapLines = $bindable(),
     fontSize = $bindable(),
-    onreload,
-    ondownload,
     onminimize,
     onclose,
   }: {
     editor: FileEditor | undefined;
-    online: boolean;
-    canReload: boolean;
+    actions: Actions;
+    palette: string;
+    onpalette: (value: string) => void;
     pinned: boolean;
     maximized: boolean;
     showLineNumbers: boolean;
     wrapLines: boolean;
     fontSize: number;
-    onreload: () => void;
-    ondownload: () => void;
     onminimize: () => void;
     onclose: () => void;
   } = $props();
   const status = $derived(editor?.status());
-  const modifier = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl+';
   let searchRequested = false;
 </script>
 
@@ -51,38 +51,43 @@
         onCloseAutoFocus={(event) => {
           if (searchRequested) {
             event.preventDefault();
-            editor?.search();
+            actions.searchEditor?.();
             searchRequested = false;
           }
         }}
       >
         <DropdownMenu.Item
           class="menu-item"
-          disabled={!status?.canSave}
-          onSelect={() => editor?.save()}
+          disabled={!actions.save}
+          onSelect={() => actions.save?.()}
         >
-          {t('save')}<kbd>{modifier}S</kbd>
+          {t('save')}<ShortcutHint command="save" />
         </DropdownMenu.Item>
         <DropdownMenu.Item
           class="menu-item"
-          disabled={!status?.loaded}
-          onSelect={() => {
-            searchRequested = true;
-          }}
+          disabled={!actions.saveAs}
+          onSelect={() => actions.saveAs?.()}
         >
-          {t('search')}<kbd>{modifier}F</kbd>
+          {t('saveAs')}<ShortcutHint command="saveAs" />
         </DropdownMenu.Item>
         <DropdownMenu.Item
           class="menu-item"
-          disabled={!canReload}
-          onSelect={onreload}
+          disabled={!actions.searchEditor}
+          onSelect={() => (searchRequested = true)}
+        >
+          {t('search')}<ShortcutHint command="searchEditor" />
+        </DropdownMenu.Item>
+        <DropdownMenu.Item
+          class="menu-item"
+          disabled={!actions.reloadEditor}
+          onSelect={() => actions.reloadEditor?.()}
         >
           {t('reload')}
         </DropdownMenu.Item>
         <DropdownMenu.Item
           class="menu-item"
-          disabled={!online}
-          onSelect={ondownload}
+          disabled={!actions.downloadEditor}
+          onSelect={() => actions.downloadEditor?.()}
         >
           {t('download')}
         </DropdownMenu.Item>
@@ -190,6 +195,29 @@
         >
           {t('defaultFontSize')}
         </DropdownMenu.Item>
+        <DropdownMenu.Separator class="menu-separator" />
+        <DropdownMenu.Sub>
+          <DropdownMenu.SubTrigger class="menu-item">
+            {t('theme')}<ChevronRight class="menu-arrow" size={14} />
+          </DropdownMenu.SubTrigger>
+          <DropdownMenu.SubContent
+            class="menu"
+            data-file-window-menu
+            sideOffset={4}
+          >
+            <DropdownMenu.RadioGroup value={palette} onValueChange={onpalette}>
+              {#each Object.entries(editorThemes) as [id, theme] (id)}
+                <DropdownMenu.RadioItem value={id} class="menu-item">
+                  <span class="check-slot">
+                    {#if palette === id}<Check size={13} />{/if}
+                  </span>{language() === 'zh'
+                    ? (theme.nameZh ?? theme.name)
+                    : theme.name}
+                </DropdownMenu.RadioItem>
+              {/each}
+            </DropdownMenu.RadioGroup>
+          </DropdownMenu.SubContent>
+        </DropdownMenu.Sub>
       </DropdownMenu.Content>
     </DropdownMenu.Portal>
   </DropdownMenu.Root>

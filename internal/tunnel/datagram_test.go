@@ -2,13 +2,12 @@ package tunnel
 
 import (
 	"bytes"
-	"github.com/coder/websocket"
 	"testing"
 )
 
 func TestDatagramBoundaries(t *testing.T) {
 	s, c := streamPair(t)
-	other := New(s.ctx, c)
+	other := New(t.Context(), c)
 	for _, d := range []Datagram{{Flow: 1}, {Flow: 2, Data: bytes.Repeat([]byte{255}, MaxDatagram)}, {Flow: 1, Data: []byte("after-large")}, {Flow: 2, Close: true}} {
 		done := make(chan error, 1)
 		go func(d Datagram) { done <- other.WriteDatagram(d) }(d)
@@ -30,7 +29,7 @@ func TestDatagramRejectsInvalidFrames(t *testing.T) {
 	for _, frame := range [][]byte{{packetData}, {packetData, 0, 0, 0, 0, 0, 0, 0, 0}, {packetClose, 0, 0, 0, 0, 0, 0, 0, 1, 1}, {Data, 0, 0, 0, 0, 0, 0, 0, 1}, make([]byte, MaxFrame+1)} {
 		t.Run("invalid", func(t *testing.T) {
 			s, c := streamPair(t)
-			go c.Write(s.ctx, websocket.MessageBinary, frame)
+			go writeTestFrame(c, frame)
 			if _, err := s.ReadDatagram(); err == nil {
 				t.Fatal("invalid datagram accepted")
 			}

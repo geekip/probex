@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import { ContextMenu, DropdownMenu } from 'bits-ui';
-  import { Settings, Pencil, KeyRound, Trash2, Check, X } from '@lucide/svelte';
+  import { Ellipsis, Pencil, KeyRound, Trash2, Check, X } from '@lucide/svelte';
   import type { Node } from '@/features/nodes/types';
   import { t } from '@/shared/settings.svelte';
 
@@ -71,10 +71,10 @@
   <DropdownMenu.Root>
     <DropdownMenu.Trigger
       class="icon-button node-menu"
-      aria-label={`${node.name} ${t('settings')}`}
-      title={t('settings')}
+      aria-label={`${node.name} ${t('actions')}`}
+      title={t('actions')}
     >
-      <Settings size={15} />
+      <Ellipsis size={15} aria-hidden="true" />
     </DropdownMenu.Trigger>
     <DropdownMenu.Portal>
       <DropdownMenu.Content class="menu" align="end" sideOffset={6}>

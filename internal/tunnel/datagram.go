@@ -3,7 +3,6 @@ package tunnel
 import (
 	"encoding/binary"
 	"errors"
-	"github.com/coder/websocket"
 	"time"
 )
 
@@ -20,33 +19,33 @@ type Datagram struct {
 	Close bool
 }
 
-// Each WebSocket message carries exactly one UDP datagram or flow close.
+// Each native record carries exactly one UDP datagram or flow close.
 func (s *Stream) WriteDatagram(d Datagram) error {
 	if d.Flow == 0 || len(d.Data) > MaxDatagram || d.Close && len(d.Data) != 0 {
 		return errors.New("invalid UDP datagram")
 	}
-	b := make([]byte, 9+len(d.Data))
-	b[0] = packetData
+	b := make([]byte, 8+len(d.Data))
+	kind := packetData
 	if d.Close {
-		b[0] = packetClose
+		kind = packetClose
 	}
-	binary.BigEndian.PutUint64(b[1:9], d.Flow)
-	copy(b[9:], d.Data)
+	binary.BigEndian.PutUint64(b[:8], d.Flow)
+	copy(b[8:], d.Data)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.conn.Write(s.ctx, websocket.MessageBinary, b); err != nil {
+	if err := s.writeFrame(kind, b); err != nil {
 		s.Close()
 		return err
 	}
 	return nil
 }
 func (s *Stream) ReadDatagram() (Datagram, error) {
-	typ, b, err := s.conn.Read(s.ctx)
+	b, err := s.readFrame()
 	if err != nil {
 		s.Close()
 		return Datagram{}, err
 	}
-	if typ != websocket.MessageBinary || len(b) < 9 || (b[0] != packetData && b[0] != packetClose) || b[0] == packetClose && len(b) != 9 || len(b) > 9+MaxDatagram {
+	if len(b) < 9 || (b[0] != packetData && b[0] != packetClose) || b[0] == packetClose && len(b) != 9 || len(b) > 9+MaxDatagram {
 		s.Close()
 		return Datagram{}, errors.New("invalid UDP tunnel frame")
 	}

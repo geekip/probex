@@ -5,10 +5,8 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
-	"io"
 	"math/big"
 	"net"
-	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -19,36 +17,11 @@ import (
 	"time"
 )
 
-func TestFileResponseHeadersAreScoped(t *testing.T) {
-	src := http.Header{
-		"Content-Length": {"10"},
-		"Content-Range":  {"bytes 0-9/20"},
-		"Content-Type":   {"text/plain"},
-		"Cache-Control":  {"public"},
-		"Vary":           {"Accept"},
-	}
-	dst := http.Header{"Cache-Control": {"no-store"}}
-	copyResponseHeaders(dst, src, "Content-Length", "Content-Range")
-	if len(dst) != 3 || dst.Get("Content-Length") != "10" || dst.Get("Content-Range") != "bytes 0-9/20" || dst.Get("Cache-Control") != "no-store" {
-		t.Fatalf("unexpected headers: %v", dst)
-	}
-}
-
-func TestFileRequestHeadersAreScoped(t *testing.T) {
-	src := http.Header{
-		"X-Custom-Identity": {"authenticated-user"},
-		"Cookie":            {"session=example"},
-		"Content-Type":      {"application/octet-stream"},
-		"Range":             {"bytes=0-5"},
-		"If-Range":          {"example"},
-		"Upload-Offset":     {"6"},
-	}
-	dst := make(http.Header)
-	copyFileRequestHeaders(dst, src)
-	if len(dst) != 4 || dst.Get("Content-Type") != src.Get("Content-Type") ||
-		dst.Get("Range") != src.Get("Range") || dst.Get("If-Range") != src.Get("If-Range") ||
-		dst.Get("Upload-Offset") != src.Get("Upload-Offset") {
-		t.Fatalf("unexpected headers: %v", dst)
+func TestAttachmentResponseHeadersAreScoped(t *testing.T) {
+	w := httptest.NewRecorder()
+	fileAttachment(w, "/tmp/file.txt")
+	if w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Content-Type") != "application/octet-stream" || !strings.HasPrefix(w.Header().Get("Content-Disposition"), "attachment;") {
+		t.Fatal(w.Header())
 	}
 }
 
@@ -163,12 +136,8 @@ func TestExportSelfSignedServerCertificateChecksTimeAndUsage(t *testing.T) {
 }
 
 func TestCLINoReplaceKeepsConcurrentDownload(t *testing.T) {
-	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(r.URL.Query().Get("path")))
-	}))
-	defer remote.Close()
 	dest := filepath.Join(t.TempDir(), "saved.txt")
-	c := copyClient{ctx: context.Background(), base: remote.URL, client: remote.Client(), node: protocol.Node{ID: "1"}}
+	c := copyClient{ctx: context.Background(), node: protocol.Node{ID: "1"}}
 	start := make(chan struct{})
 	type copyResult struct {
 		path string
@@ -178,7 +147,7 @@ func TestCLINoReplaceKeepsConcurrentDownload(t *testing.T) {
 	for _, path := range []string{"/first", "/second"} {
 		go func() {
 			<-start
-			done <- copyResult{path, c.download(path, dest, false)}
+			done <- copyResult{path, c.saveDownload(path, dest, false, int64(len(path)), strings.NewReader(path))}
 		}()
 	}
 	close(start)
@@ -196,7 +165,7 @@ func TestManagementPortSurvivesConflictingSavedForward(t *testing.T) {
 	const childAddress = "PROBEX_TEST_MANAGEMENT_ADDRESS"
 	const childDB = "PROBEX_TEST_MANAGEMENT_DB"
 	if address := os.Getenv(childAddress); address != "" {
-		if err := Main([]string{"listen", address, "--admin-token", "test", "--db", os.Getenv(childDB)}); err != nil {
+		if err := Main([]string{"listen", address, "--password", "test", "--db", os.Getenv(childDB), "--config", filepath.Join(filepath.Dir(os.Getenv(childDB)), "config.json")}); err != nil {
 			t.Fatal(err)
 		}
 		return
@@ -230,7 +199,6 @@ func TestManagementPortSurvivesConflictingSavedForward(t *testing.T) {
 	go func() { data, _ := cmd.CombinedOutput(); output <- string(data) }()
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
-	client := http.Client{Timeout: 200 * time.Millisecond}
 	for {
 		select {
 		case data := <-output:
@@ -238,19 +206,15 @@ func TestManagementPortSurvivesConflictingSavedForward(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal("management server did not respond")
 		case <-ticker.C:
-			req, err := http.NewRequestWithContext(ctx, "GET", "http://"+address+"/api/forwards", nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			req.Header.Set("Authorization", "Bearer test")
-			resp, err := client.Do(req)
+			client, err := dialAdmin(ctx, "tcp://"+address, "test", "")
 			if err != nil {
 				continue
 			}
-			body, err := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			if err != nil || resp.StatusCode != 200 || !strings.Contains(string(body), `"status":"listen_error"`) {
-				t.Fatalf("unexpected saved forward response: %d, %s (%v)", resp.StatusCode, body, err)
+			var list []Forward
+			err = client.call(ctx, "forwards.list", "", "", nil, &list)
+			client.conn.Close()
+			if err != nil || len(list) != 1 || list[0].Status != "listen_error" {
+				t.Fatalf("saved forward: %+v, %v", list, err)
 			}
 			cancel()
 			if data := <-output; !strings.Contains(data, address+": listen port unavailable:") {

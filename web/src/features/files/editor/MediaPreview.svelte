@@ -1,10 +1,12 @@
 <script lang="ts">
   import type { OpenedFile } from '@/features/files/editor/FileWindow.svelte';
   import type { Transfers } from '@/features/transfers/store.svelte';
+  import { useWorkspace } from '@/shared/workspace.svelte';
   import EditorNotice from './EditorNotice.svelte';
   import FileLoadFeedback from './FileLoadFeedback.svelte';
   import PDFPreview from './PDFPreview.svelte';
-  import { t } from '@/shared/settings.svelte';
+  import { untrack } from 'svelte';
+  import { language, t } from '@/shared/settings.svelte';
   let {
     file,
     active,
@@ -16,14 +18,15 @@
     manager: Transfers;
     onerror: (message: string) => void;
   } = $props();
+  const workspace = useWorkspace();
   let error = $state(''),
     loading = $state(true),
     generation = $state(0),
     media = $state<HTMLMediaElement>(),
     time = 0;
   const source = $derived(
-    manager.owner
-      ? `/api/nodes/${file.node.id}/preview?${new URLSearchParams({ path: file.entry.path, file_session: manager.owner })}`
+    workspace.owner
+      ? `/api/nodes/${file.node.id}/preview?${new URLSearchParams({ path: file.entry.path, file_session: workspace.owner, lang: untrack(language) })}`
       : '',
   );
   export function reload() {
@@ -51,7 +54,7 @@
   });
   $effect(() => {
     if (active && !source)
-      void manager
+      void workspace
         .session()
         .catch((failure) => failed((failure as Error).message));
     generation;

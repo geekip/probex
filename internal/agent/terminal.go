@@ -138,15 +138,15 @@ func (s *session) runTerminal(t *terminalSession, stream *tunnel.Stream) error {
 	s.releaseTerminal(t)
 	result := protocol.Message{Type: "term_exit", ID: t.id, ExitCode: &code}
 	if wasClosed {
-		result.Error = "terminal closed"
+		result.Code, result.Error = "terminal_closed", "terminal closed"
 	} else if err != nil {
-		result.Error = err.Error()
+		result.Code, result.Error = "terminal_failed", err.Error()
 	} else if stopErr != nil {
-		result.Error = stopErr.Error()
+		result.Code, result.Error = "terminal_failed", stopErr.Error()
 	}
 	if err := s.send(result); err != nil {
 		stream.Close()
-		s.conn.CloseNow()
+		s.conn.Close()
 	}
 	// The server acknowledges output FIN and exit by finishing the input half.
 	<-inputDone

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { Snippet } from 'svelte';
   import {
     File,
     FileSymlink,
@@ -19,6 +20,11 @@
   import { t, bytes, date } from '@/shared/settings.svelte';
   let {
     entries,
+    scrollTop,
+    viewport,
+    rowHeight,
+    status,
+    statusHeight = $bindable(0),
     path,
     windows,
     nodeID,
@@ -28,21 +34,28 @@
     sort,
     order,
     onselect,
+    onkeydown,
     onopen,
     onsort,
     onmove,
     onupload,
   }: {
     entries: FileEntry[];
+    scrollTop: number;
+    viewport: number;
+    rowHeight: number;
+    status?: Snippet;
+    statusHeight?: number;
     path: string;
     windows: boolean;
     nodeID: string;
     columns: string[];
-    selection: string[];
+    selection: ReadonlySet<string>;
     disabled: boolean;
     sort: string;
     order: 'asc' | 'desc';
     onselect: (entry: FileEntry, event: MouseEvent) => void;
+    onkeydown: (event: KeyboardEvent) => void;
     onopen: (entry: FileEntry) => void;
     onsort: (field: string) => void;
     onmove: (entries: FileEntry[], target: FileEntry) => void;
@@ -53,7 +66,27 @@
     path: parentPath(path, windows),
     type: 'directory',
   });
-  const rows = $derived([parent, ...entries]);
+  const overscan = 8;
+  // The parent and status are fixed parts of the table body. Only file rows
+  // use virtual spacers and the configured row height.
+  const start = $derived(
+    Math.max(
+      0,
+      Math.min(
+        entries.length,
+        Math.floor((scrollTop - (status ? statusHeight : 0)) / rowHeight) -
+          1 -
+          overscan,
+      ),
+    ),
+  );
+  const end = $derived(
+    Math.min(
+      entries.length,
+      start + Math.ceil(viewport / rowHeight) + 2 * overscan,
+    ),
+  );
+  const displayed = $derived([parent, ...entries.slice(start, end)]);
   const headers = {
     name: { label: 'fileName', min: 180, weight: 4 },
     mtime: { label: 'modifiedTime', min: 100, max: 160, weight: 2 },
@@ -100,8 +133,8 @@
         canDrag: () => !disabled && entry.name !== '..',
         getInitialData: () => ({
           nodeID,
-          entries: selection.includes(entry.path)
-            ? entries.filter((e) => selection.includes(e.path))
+          entries: selection.has(entry.path)
+            ? entries.filter((e) => selection.has(e.path))
             : [entry],
         }),
         onGenerateDragPreview: ({ source, nativeSetDragImage }) => {
@@ -184,6 +217,12 @@
 
 <table
   class="file-table"
+  role="grid"
+  tabindex="0"
+  aria-multiselectable="true"
+  {onkeydown}
+  style:--file-row-height={rowHeight + 'px'}
+  aria-rowcount={entries.length + (status ? 3 : 2)}
   style:min-width={`${minWidth}px`}
   aria-label={t('fileManager')}
   use:externalDrop
@@ -218,10 +257,13 @@
     </tr>
   </thead>
   <tbody>
-    {#each rows as entry, index (index === 0 ? 'parent' : entry.path)}
+    {#each displayed as entry, offset (entry === parent ? 'parent' : entry.path)}
+      {@const index = offset === 0 ? 0 : start + offset}
       <!-- svelte-ignore a11y_no_noninteractive_element_interactions a11y_click_events_have_key_events (The file button provides keyboard activation for the row.) -->
       <tr
-        class:selected={index !== 0 && selection.includes(entry.path)}
+        aria-rowindex={index + 2 + (index !== 0 && status ? 1 : 0)}
+        aria-selected={index !== 0 && selection.has(entry.path)}
+        class:selected={index !== 0 && selection.has(entry.path)}
         class:cut={index !== 0 &&
           clipboard.nodeID === nodeID &&
           clipboard.cut &&
@@ -244,14 +286,8 @@
                 title={entry.link_error
                   ? `${entry.path}\n${entry.link_error}`
                   : entry.path}
-                aria-pressed={index !== 0 && selection.includes(entry.path)}
+                aria-pressed={index !== 0 && selection.has(entry.path)}
                 {disabled}
-                onkeydown={(event) => {
-                  if (event.key === 'Enter') {
-                    event.preventDefault();
-                    onopen(entry);
-                  }
-                }}
               >
                 {#if entry.type === 'symlink' || entry.link_kind}
                   {#if entry.link_target_type === 'directory'}{@html folderSymlinkIcon}{:else}<FileSymlink
@@ -272,6 +308,30 @@
                 entry.gid ??
                 '—'}{/if}
           </td>{/each}
-      </tr>{/each}
+      </tr>
+      {#if index === 0}
+        {#if status}
+          <tr class="file-status-row" aria-rowindex={3}>
+            <td colspan={shown.length} bind:clientHeight={statusHeight}>
+              {@render status()}
+            </td>
+          </tr>
+        {/if}
+        {#if start > 0}
+          <tr class="file-spacer" aria-hidden="true">
+            <td colspan={shown.length} style:height={start * rowHeight + 'px'}
+            ></td>
+          </tr>
+        {/if}
+      {/if}
+    {/each}
+    {#if end < entries.length}
+      <tr class="file-spacer" aria-hidden="true">
+        <td
+          colspan={shown.length}
+          style:height={(entries.length - end) * rowHeight + 'px'}
+        ></td>
+      </tr>
+    {/if}
   </tbody>
 </table>

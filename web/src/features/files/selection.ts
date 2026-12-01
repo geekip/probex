@@ -1,6 +1,11 @@
 import Selecto from 'selecto';
 
+import type { FileEntry } from './api';
+
 type SelectionOptions = {
+  entries: FileEntry[];
+  rowHeight: number;
+  statusOffset: number;
   disabled: boolean;
   selection: string[];
   onchange: (paths: string[]) => void;
@@ -12,10 +17,30 @@ export function selectRows(element: HTMLElement, options: SelectionOptions) {
       'tbody tr[data-file-path]:not([data-parent])',
     ),
   ];
-  const publish = (selected: (HTMLElement | SVGElement)[]) => {
-    if (!options.disabled)
-      options.onchange(selected.map((row) => row.dataset.filePath!));
+  let origin = 0;
+  let retained: string[] = [];
+  const rowAt = (clientY: number) => {
+    const table = element.querySelector('table')!;
+    const top = element.getBoundingClientRect().top + element.clientTop;
+    const header = table.tHead!.getBoundingClientRect().height;
+    // The parent directory and status precede the selectable rows.
+    return (
+      Math.floor(
+        (clientY - top + element.scrollTop - header - options.statusOffset) /
+          options.rowHeight,
+      ) - 1
+    );
   };
+  function publish(clientY: number) {
+    if (options.disabled) return;
+    const current = rowAt(clientY);
+    const start = Math.max(0, Math.min(origin, current));
+    const end = Math.max(0, Math.max(origin, current) + 1);
+    const paths = new Set(retained);
+    for (const entry of options.entries.slice(start, end))
+      paths.add(entry.path);
+    options.onchange([...paths]);
+  }
   const selecto = new Selecto({
     dragContainer: element,
     className: 'file-selection-box',
@@ -34,9 +59,14 @@ export function selectRows(element: HTMLElement, options: SelectionOptions) {
         options.disabled ||
         event.type !== 'mousedown' ||
         event.button !== 0 ||
-        (event.target as Element).closest('button, thead')
+        (event.target as Element).closest('button, thead, .file-status-row')
       )
         return false;
+      origin = rowAt(event.clientY);
+      retained =
+        event.ctrlKey || event.metaKey || event.shiftKey
+          ? options.selection
+          : [];
       selecto.setSelectedTargets(
         rows().filter((row) =>
           options.selection.includes(row.dataset.filePath!),
@@ -47,15 +77,13 @@ export function selectRows(element: HTMLElement, options: SelectionOptions) {
     },
   });
   selecto
-    .on('select', ({ selected, rect }) => {
-      if (rect.width && rect.height) publish(selected);
+    .on('select', ({ inputEvent, rect }) => {
+      if (rect.width && rect.height) publish(inputEvent.clientY);
     })
-    .on('selectEnd', ({ selected, isClick, inputEvent }) => {
-      if (
-        !isClick ||
-        !(inputEvent.target as Element).closest('[data-file-path]')
-      )
-        publish(selected);
+    .on('selectEnd', ({ isClick, inputEvent }) => {
+      if (!isClick) publish(inputEvent.clientY);
+      else if (!(inputEvent.target as Element).closest('[data-file-path]'))
+        options.onchange([]);
     })
     .on('scroll', ({ direction }) => {
       element.scrollBy(direction[0] * 16, direction[1] * 16);

@@ -1,4 +1,5 @@
-import { FileError, fileJSON, remoteJoin, type FileEntry } from './api';
+import { remoteJoin } from './api';
+import { fileBatch } from './directory';
 import type { PickedFile } from '@/features/transfers/store.svelte';
 import { t } from '@/shared/settings.svelte';
 
@@ -10,34 +11,15 @@ export type UploadSelection = {
 export type UploadConflict = {
   relative: string;
   kind: 'file' | 'directory' | 'blocked';
+  error?: string;
 };
 export type UploadPlan = {
   target: string;
   owner: string;
   files: PickedFile[];
-  directories: string[][];
+  directories: string[];
   conflicts: UploadConflict[];
 };
-
-const batchSize = 6;
-
-async function stat(
-  nodeID: string,
-  path: string,
-  owner: string,
-  signal: AbortSignal,
-) {
-  try {
-    return await fileJSON<FileEntry>(
-      `nodes/${nodeID}/stat?${new URLSearchParams({ path })}`,
-      { signal },
-      owner,
-    );
-  } catch (error) {
-    if (error instanceof FileError && error.code === 'not_found') return null;
-    throw error;
-  }
-}
 
 export async function checkUpload(
   nodeID: string,
@@ -73,47 +55,43 @@ export async function checkUpload(
     directories: [],
     conflicts: [],
   };
-  const candidates = (parent: string, check: boolean) =>
-    Array.from(children.get(parent) ?? [], ([relative, file]) => ({
-      relative,
-      file,
-      check,
-    }));
-  let level = candidates('', true);
-  while (level.length) {
-    const next: typeof level = [];
-    const missing: string[] = [];
-    for (let offset = 0; offset < level.length; offset += batchSize) {
-      const batch = level.slice(offset, offset + batchSize);
-      const existing = await Promise.all(
-        batch.map((item) =>
-          item.check
-            ? stat(
-                nodeID,
-                remoteJoin(selection.target, item.relative, windows),
-                owner,
-                signal,
-              )
-            : null,
-        ),
-      );
-      for (const [index, { relative, file }] of batch.entries()) {
-        const entry = existing[index];
-        if (entry && entry.type !== (file ? 'file' : 'directory')) {
+  const paths = [...children.values()].flatMap((siblings) =>
+    [...siblings.keys()].map((relative) => ({
+      path: remoteJoin(selection.target, relative, windows),
+    })),
+  );
+  const rows = await fileBatch(nodeID, 'stat', paths, owner, { signal });
+  const byPath = new Map(rows.map((row) => [row.path, row]));
+  let parents = [''];
+  while (parents.length) {
+    const next: string[] = [];
+    for (const parent of parents) {
+      for (const [relative, file] of children.get(parent) ?? []) {
+        const existing = byPath.get(
+          remoteJoin(selection.target, relative, windows),
+        )!;
+        if (existing.failure) {
+          plan.conflicts.push({
+            relative,
+            kind: 'blocked',
+            error: existing.failure.error,
+          });
+          continue;
+        }
+        if (existing.type && existing.type !== (file ? 'file' : 'directory')) {
           plan.conflicts.push({ relative, kind: 'blocked' });
         } else if (file) {
-          if (entry) plan.conflicts.push({ relative, kind: 'file' });
-          plan.files.push({ ...file, overwrite: !!entry });
+          if (existing.type) plan.conflicts.push({ relative, kind: 'file' });
+          plan.files.push({ ...file, overwrite: !!existing.type });
         } else {
-          if (!entry) missing.push(relative);
-          else if (!relative.includes('/') || !children.has(relative))
+          if (!existing.type) plan.directories.push(relative);
+          else if (!parent || !children.has(relative))
             plan.conflicts.push({ relative, kind: 'directory' });
-          next.push(...candidates(relative, !!entry));
+          next.push(relative);
         }
       }
     }
-    if (missing.length) plan.directories.push(missing);
-    level = next;
+    parents = next;
   }
   return plan;
 }
@@ -124,30 +102,14 @@ export async function createUploadDirectories(
   windows: boolean,
   signal: AbortSignal,
 ) {
-  for (const level of plan.directories) {
-    for (let offset = 0; offset < level.length; offset += batchSize) {
-      const results = await Promise.allSettled(
-        level.slice(offset, offset + batchSize).map(async (relative) => {
-          const path = remoteJoin(plan.target, relative, windows);
-          try {
-            await fileJSON(
-              `nodes/${nodeID}/directories`,
-              { method: 'POST', body: JSON.stringify({ path }), signal },
-              plan.owner,
-            );
-          } catch (error) {
-            if (
-              !(error instanceof FileError) ||
-              error.code !== 'exists' ||
-              (await stat(nodeID, path, plan.owner, signal))?.type !==
-                'directory'
-            )
-              throw error;
-          }
-        }),
-      );
-      const failed = results.find((result) => result.status === 'rejected');
-      if (failed) throw failed.reason;
-    }
-  }
+  if (!plan.directories.length) return [];
+  return fileBatch(
+    nodeID,
+    'mkdir',
+    plan.directories.map((relative) => ({
+      path: remoteJoin(plan.target, relative, windows),
+    })),
+    plan.owner,
+    { signal },
+  );
 }

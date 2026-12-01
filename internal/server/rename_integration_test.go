@@ -16,7 +16,7 @@ func TestRenamePreservesIdentityAndEnrollment(t *testing.T) {
 	original := f.node()
 	command := f.wait(f.command(original.ID, "printf BEFORE_RENAME", 5))
 	var renamed protocol.Node
-	f.request("PATCH", "/api/nodes/"+original.ID, map[string]string{"name": "renamed-router"}, 200, &renamed)
+	f.rpc("nodes.rename", original.ID, "", map[string]string{"name": "renamed-router"}, 200, &renamed)
 	if renamed.ID != original.ID || renamed.Name != "renamed-router" || !renamed.Online || renamed.CreatedAt != original.CreatedAt {
 		t.Fatal("rename changed identity or connection", renamed)
 	}
@@ -31,50 +31,48 @@ func TestRenamePreservesIdentityAndEnrollment(t *testing.T) {
 		t.Fatal(result)
 	}
 	var history []protocol.Command
-	f.request("GET", "/api/nodes/"+original.ID+"/commands", nil, 200, &history)
+	f.rpc("commands.history", original.ID, "", nil, 200, &history)
 	if len(history) != 2 || history[1].ID != command.ID {
 		t.Fatal("history lost", history)
 	}
-	f.request("POST", "/api/nodes", map[string]string{"name": renamed.Name}, 409, nil)
-	f.request("PATCH", "/api/nodes/"+original.ID, map[string]string{"name": "bad name"}, 400, nil)
-	f.request("PATCH", "/api/nodes/"+original.ID, map[string]string{"name": ""}, 400, nil)
-	f.request("PATCH", "/api/nodes/"+original.ID, map[string]string{"name": renamed.Name, "extra": "bad"}, 400, nil)
-	f.request("PATCH", "/api/nodes/"+original.ID, map[string]string{"name": renamed.Name}, 200, nil)
-	req, err := http.NewRequest("PATCH", f.http.URL+"/api/nodes/"+original.ID, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp, err := http.DefaultClient.Do(req)
+	f.rpc("nodes.add", "", "", map[string]string{"name": renamed.Name}, 409, nil)
+	f.rpc("nodes.rename", original.ID, "", map[string]string{"name": "bad name"}, 400, nil)
+	f.rpc("nodes.rename", original.ID, "", map[string]string{"name": ""}, 400, nil)
+	f.rpc("nodes.rename", original.ID, "", map[string]string{"name": renamed.Name, "extra": "bad"}, 400, nil)
+	f.rpc("nodes.rename", original.ID, "", map[string]string{"name": renamed.Name}, 200, nil)
+	// The former HTTP rename path is retired for both guests and operators.
+	resp, err := http.Get(f.http.URL + "/api/nodes/" + original.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != 401 {
-		t.Fatal("unauthenticated rename", resp.StatusCode)
+	if resp.StatusCode != 404 {
+		t.Fatal("old node route is public", resp.Status)
 	}
+
 	f.stopAgent()
 	var created struct {
 		Node protocol.Node `json:"node"`
 		Key  string        `json:"key"`
 	}
-	f.request("POST", "/api/nodes", map[string]string{"name": "pending-before"}, 201, &created)
-	f.request("PATCH", "/api/nodes/"+created.Node.ID, map[string]string{"name": renamed.Name}, 409, nil)
-	f.request("GET", "/api/nodes/"+created.Node.ID, nil, 200, &renamed)
+	f.rpc("nodes.add", "", "", map[string]string{"name": "pending-before"}, 200, &created)
+	f.rpc("nodes.rename", created.Node.ID, "", map[string]string{"name": renamed.Name}, 409, nil)
+	f.rpc("nodes.get", created.Node.ID, "", nil, 200, &renamed)
 	if renamed.Name != "pending-before" || renamed.Admission != "invited" {
 		t.Fatal("failed rename changed node", renamed)
 	}
-	f.request("PATCH", "/api/nodes/"+created.Node.ID, map[string]string{"name": "pending-after"}, 200, nil)
+	f.rpc("nodes.rename", created.Node.ID, "", map[string]string{"name": "pending-after"}, 200, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	f.cancel = cancel
 	f.done = make(chan error, 1)
 	state := filepath.Join(t.TempDir(), "renamed.json")
 	go func() {
-		f.done <- agent.Run(ctx, agent.Config{Server: f.http.URL, JoinKey: created.Key, State: state})
+		f.done <- agent.Run(ctx, agent.Config{Server: f.http.NativeURL, JoinKey: created.Key, State: state})
 	}()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		renamed = protocol.Node{}
-		f.request("GET", "/api/nodes/"+created.Node.ID, nil, 200, &renamed)
+		f.rpc("nodes.get", created.Node.ID, "", nil, 200, &renamed)
 		if renamed.Online {
 			break
 		}
@@ -87,6 +85,6 @@ func TestRenamePreservesIdentityAndEnrollment(t *testing.T) {
 		t.Fatal("enrollment overwrote display name", renamed)
 	}
 	f.stopAgent()
-	f.request("DELETE", "/api/nodes/"+created.Node.ID, nil, 200, nil)
-	f.request("PATCH", "/api/nodes/"+created.Node.ID, map[string]string{"name": "removed"}, 404, nil)
+	f.rpc("nodes.remove", created.Node.ID, "", nil, 200, nil)
+	f.rpc("nodes.rename", created.Node.ID, "", map[string]string{"name": "removed"}, 404, nil)
 }

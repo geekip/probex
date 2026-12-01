@@ -1,18 +1,12 @@
+import { rpc } from '@/shared/rpc';
+import type { Notify } from '@/shared/notice';
+import type { WorkspaceConnection } from '@/shared/workspace.svelte';
 import { untrack } from 'svelte';
 import type { Node } from '@/features/nodes/types';
-import {
-  FileError,
-  fileRequest,
-  fileJSON,
-  type FileEntry,
-} from '@/features/files/api';
-import { t } from '@/shared/settings.svelte';
-import { api } from '@/shared/api';
-import {
-  updateKey,
-  type UpdateNotice,
-  type UpdateScope,
-} from '@/shared/updates';
+import { FileError, parentPath, type FileEntry } from '@/features/files/api';
+import { exchangeFile } from '@/features/files/stream';
+import { language, t } from '@/shared/settings.svelte';
+import { ApiError } from '@/shared/api';
 
 export type Transfer = {
   id: number;
@@ -26,6 +20,7 @@ export type Transfer = {
   state: 'running' | 'queued' | 'paused' | 'failed' | 'completed';
   error: string;
   file?: File;
+  source?: string;
   serverID?: string;
   owner?: string;
   overwrite: boolean;
@@ -34,170 +29,42 @@ export type Transfer = {
   operation?: Promise<void>;
   controller?: AbortController;
 };
-type Upload = {
-  id: string;
-  path: string;
-  size: number;
-  offset: number;
-  state: string;
-};
-type Event = {
-  type: string;
-  id?: string;
-  node_id?: string;
-  upload?: Upload;
-  error?: string;
-};
 export type PickedFile = { file: File; relative: string; overwrite?: boolean };
-export function createTransfers(onerror: (message: string) => void) {
+export function createTransfers(
+  connection: WorkspaceConnection,
+  notify: Notify,
+) {
   let tasks = $state<Transfer[]>([]),
-    owner = $state(''),
-    connecting = $state(false),
     visible = $state(false);
-  let sequence = 0,
-    socket: WebSocket | undefined,
-    ready: Promise<string> | undefined,
-    closed = false;
-  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
-  let reconnectDelay = 1000;
-  const listeners = new Map<
-    string,
-    {
-      scope: UpdateScope;
-      callbacks: Set<(event: UpdateNotice) => void>;
-    }
-  >();
-  const updates = new Map<string, Event>();
+  let sequence = 0;
+  let connected = false;
+  $effect(() => {
+    const available = !!connection.owner;
+    if (connected && !available)
+      untrack(() => {
+        for (const task of tasks)
+          if (!['completed', 'failed'].includes(task.state)) {
+            task.state = 'failed';
+            task.error = t('fileSessionEnded');
+            task.controller?.abort();
+          }
+      });
+    connected = available;
+  });
+  const { connect, session } = connection;
   function complete(task: Transfer) {
     if (task.state === 'completed') return;
     task.state = 'completed';
     task.error = '';
     task.file = undefined;
   }
-  function update(event: Event) {
-    const data = event.upload;
-    if (!data) return;
-    updates.set(data.id, event);
-    const task = tasks.find(
-      (task) => task.serverID === data.id && task.owner === owner,
-    );
-    if (!task || task.cancelled) return;
-    task.offset = Math.max(task.offset, data.offset);
-    task.size = data.size;
-    if (data.state === 'completed') complete(task);
-    if (data.state === 'failed') {
-      task.state = 'failed';
-      task.error = event.error || t('transferFailed');
-      task.controller?.abort();
-    }
-    pump();
-  }
-  function subscribe(
-    scope: UpdateScope,
-    callback: (event: UpdateNotice) => void,
-  ) {
-    const key = updateKey(scope);
-    let listener = listeners.get(key);
-    if (!listener) {
-      listener = { scope, callbacks: new Set() };
-      listeners.set(key, listener);
-    }
-    listener.callbacks.add(callback);
-    if (untrack(() => owner) && socket?.readyState === WebSocket.OPEN)
-      socket.send(JSON.stringify({ type: 'subscribe', ...scope }));
-    return () => {
-      listener.callbacks.delete(callback);
-      if (listener.callbacks.size) return;
-      listeners.delete(key);
-      if (untrack(() => owner) && socket?.readyState === WebSocket.OPEN)
-        socket.send(JSON.stringify({ type: 'unsubscribe', ...scope }));
-    };
-  }
-  function reconnect() {
-    if (closed || reconnectTimer !== undefined) return;
-    reconnectTimer = setTimeout(async () => {
-      reconnectTimer = undefined;
-      if (closed || socket) return;
-      try {
-        await api('session');
-        if (!closed) await connect();
-      } catch {
-        reconnect();
-      }
-    }, reconnectDelay);
-    reconnectDelay = Math.min(reconnectDelay * 2, 30000);
-  }
-  function connect(): Promise<string> {
-    if (
-      socket &&
-      (socket.readyState === WebSocket.OPEN ||
-        socket.readyState === WebSocket.CONNECTING)
-    )
-      return ready!;
-    closed = false;
-    clearTimeout(reconnectTimer);
-    reconnectTimer = undefined;
-    connecting = true;
-    ready = new Promise<string>((resolve, reject) => {
-      const connection = new WebSocket(
-        `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/api/file-sessions`,
-      );
-      socket = connection;
-      connection.onmessage = (message) => {
-        if (socket !== connection) return;
-        const event = JSON.parse(message.data) as Event | UpdateNotice;
-        if (event.type === 'session') {
-          owner = event.id!;
-          connecting = false;
-          reconnectDelay = 1000;
-          for (const { scope } of listeners.values())
-            connection.send(JSON.stringify({ type: 'subscribe', ...scope }));
-          resolve(owner);
-        } else if ('topic' in event) {
-          const listener = listeners.get(updateKey(event));
-          if (listener)
-            for (const callback of listener.callbacks) callback(event);
-        } else update(event);
-      };
-      connection.onerror = () => reject(new Error(t('fileSessionError')));
-      connection.onclose = () => {
-        reject(new Error(t('fileSessionEnded')));
-        if (socket !== connection) return;
-        socket = undefined;
-        owner = '';
-        connecting = false;
-        ready = undefined;
-        if (!closed)
-          for (const task of tasks)
-            if (!['completed', 'failed'].includes(task.state)) {
-              task.state = 'failed';
-              task.error = t('fileSessionEnded');
-              task.controller?.abort();
-            }
-        reconnect();
-      };
-    });
-    return ready;
-  }
-  async function session() {
-    if (!ready) throw new Error(t('fileSessionEnded'));
-    return ready;
-  }
-  function close() {
-    closed = true;
-    clearTimeout(reconnectTimer);
-    reconnectTimer = undefined;
-    socket?.close();
-    socket = undefined;
-    ready = undefined;
-    owner = '';
+  function clear() {
     for (const task of tasks) {
       task.cancelled = true;
       task.controller?.abort();
     }
     tasks = [];
     visible = false;
-    updates.clear();
   }
   function make(
     node: Node,
@@ -222,56 +89,120 @@ export function createTransfers(onerror: (message: string) => void) {
     };
   }
   async function upload(task: Transfer, signal: AbortSignal) {
+    async function call(request: object, input?: Blob) {
+      const reply = await exchangeFile(task.nodeID, request, {
+        owner: task.owner!,
+        signal,
+        input,
+      });
+      if (!reply.upload) throw new Error(t('transferFailed'));
+      return reply.upload;
+    }
     if (!task.serverID) {
-      const created = await fileJSON<Upload>(
-        `nodes/${task.nodeID}/uploads`,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            directory: task.target,
-            relative: task.relative,
-            size: task.size,
-            overwrite: task.overwrite,
-          }),
-          signal,
+      const created = await call({
+        op: 'upload.begin',
+        upload: {
+          directory: task.target,
+          relative: task.relative,
+          size: task.size,
+          overwrite: task.overwrite,
         },
-        task.owner,
-      );
+      });
       task.serverID = created.id;
       task.offset = created.offset;
-      const event = updates.get(created.id);
-      if (event) update(event);
     } else {
-      const response = await fileRequest(
-        `uploads/${task.serverID}`,
-        { method: 'HEAD', signal },
-        task.owner,
-      );
-      task.offset = Number(response.headers.get('Upload-Offset'));
+      task.offset = (
+        await call({ op: 'upload.status', id: task.serverID })
+      ).offset;
     }
     if (task.cancelled || task.state === 'paused' || task.state === 'failed')
       return;
     while (task.offset < task.size) {
-      const end = Math.min(task.size, task.offset + 8 * 1024 * 1024);
-      const result = await fileJSON<Upload>(
-        `uploads/${task.serverID}`,
-        {
-          method: 'PATCH',
-          body: task.file!.slice(task.offset, end),
-          headers: { 'Upload-Offset': String(task.offset) },
-          signal,
-        },
-        task.owner,
+      const offset = task.offset,
+        end = Math.min(task.size, offset + 8 * 1024 * 1024);
+      const result = await call(
+        { op: 'upload.write', id: task.serverID, offset, length: end - offset },
+        task.file!.slice(offset, end),
       );
+      if (result.offset !== end) throw new Error(t('transferFailed'));
       task.offset = result.offset;
     }
-    const result = await fileJSON<Upload>(
-      `uploads/${task.serverID}/commit`,
-      { method: 'POST', signal },
-      task.owner,
-    );
+    const result = await call({ op: 'upload.commit', id: task.serverID });
     if (result.state !== 'completed') throw new Error(t('transferFailed'));
     task.offset = result.offset;
+    complete(task);
+  }
+  function saveLink(href: string, name: string) {
+    const link = document.createElement('a');
+    link.href = href;
+    link.download = name;
+    document.body.append(link);
+    link.click();
+    link.remove();
+  }
+  async function receive(task: Transfer, signal: AbortSignal) {
+    if (task.serverID) await release(task);
+    const grant = await rpc<{
+      id: string;
+      size: number;
+      transport: 'http' | 'websocket';
+    }>('downloads.create', {
+      node: task.nodeID,
+      params: { path: task.source },
+    });
+    task.serverID = grant.id;
+    task.size = grant.size;
+    task.offset = 0;
+    if (task.cancelled || task.state === 'paused') {
+      await release(task);
+      return;
+    }
+    if (grant.transport === 'http') {
+      saveLink(
+        `/api/downloads/${grant.id}?${new URLSearchParams({ file_session: task.owner!, lang: language() })}`,
+        task.relative,
+      );
+      tasks = tasks.filter((item) => item !== task);
+      return;
+    }
+    const parts: ArrayBuffer[] = [];
+    let offset = 0;
+    let frame = 0;
+    try {
+      await exchangeFile(
+        task.nodeID,
+        { op: 'download.read', id: grant.id },
+        {
+          owner: task.owner!,
+          signal,
+          onStart(reply) {
+            if (reply.length !== grant.size)
+              throw new Error(t('transferFailed'));
+          },
+          onChunk(bytes) {
+            offset += bytes.length;
+            if (offset > grant.size) throw new Error(t('transferFailed'));
+            parts.push(bytes.slice().buffer);
+            if (!frame)
+              frame = requestAnimationFrame(() => {
+                frame = 0;
+                task.offset = offset;
+              });
+          },
+        },
+      );
+    } finally {
+      cancelAnimationFrame(frame);
+      task.offset = offset;
+    }
+    if (offset !== grant.size) throw new Error(t('transferFailed'));
+    const url = URL.createObjectURL(new Blob(parts));
+    try {
+      saveLink(url, task.relative);
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(url), 0);
+    }
+    task.serverID = undefined;
     complete(task);
   }
   async function run(task: Transfer) {
@@ -280,7 +211,8 @@ export function createTransfers(onerror: (message: string) => void) {
     try {
       task.owner = await session();
       if (task.cancelled || task.state === 'paused') return;
-      await upload(task, controller.signal);
+      if (task.source) await receive(task, controller.signal);
+      else await upload(task, controller.signal);
     } catch (error) {
       if (task.cancelled || task.state === 'paused') return;
       task.state = 'failed';
@@ -301,21 +233,24 @@ export function createTransfers(onerror: (message: string) => void) {
         .filter((task) => task.busy || task.state === 'running')
         .map((task) => task.nodeID),
     );
+    let receiving = tasks.some((task) => task.source && task.busy);
     for (const task of tasks)
       if (
         !task.cancelled &&
         task.state === 'queued' &&
+        !(task.source && receiving) &&
         !occupied.has(task.nodeID)
       ) {
         task.state = 'running';
         task.busy = true;
         occupied.add(task.nodeID);
+        if (task.source) receiving = true;
         task.operation = run(task);
       }
   }
   async function enqueue(node: Node, target: string, files: PickedFile[]) {
     if (!target) {
-      onerror(t('chooseDirectory'));
+      notify(t('chooseDirectory'), 'warning');
       return;
     }
     const added = files.map(({ file, relative, overwrite = false }) => ({
@@ -336,15 +271,19 @@ export function createTransfers(onerror: (message: string) => void) {
     }
   }
   async function download(node: Node, entries: FileEntry[]) {
-    const owner = await session();
-    for (const entry of entries) {
-      const link = document.createElement('a');
-      link.href = `/api/nodes/${node.id}/file?${new URLSearchParams({ path: entry.path, file_session: owner })}`;
-      link.download = entry.name;
-      document.body.append(link);
-      link.click();
-      link.remove();
-    }
+    await session();
+    const added = entries.map((entry) => ({
+      ...make(
+        node,
+        parentPath(entry.path, node.info.os === 'windows'),
+        entry.name,
+        entry.size ?? 0,
+      ),
+      source: entry.path,
+    }));
+    tasks = [...tasks, ...added];
+    visible = true;
+    pump();
   }
   async function pause(task: Transfer) {
     if (task.state === 'queued') {
@@ -363,22 +302,24 @@ export function createTransfers(onerror: (message: string) => void) {
     pump();
   }
   async function release(task: Transfer) {
-    if (task.serverID && task.owner === owner) {
+    if (task.serverID && task.owner === connection.owner) {
       try {
-        await fileRequest(
-          `uploads/${task.serverID}`,
-          { method: 'DELETE' },
-          task.owner,
-        );
+        if (task.source)
+          await rpc('downloads.cancel', { target: task.serverID });
+        else
+          await exchangeFile(
+            task.nodeID,
+            { op: 'upload.cancel', id: task.serverID },
+            { owner: task.owner },
+          );
       } catch (error) {
         if (
-          !(error instanceof FileError) ||
-          !['not_found', 'cancelled'].includes(error.code)
+          !(error instanceof ApiError) ||
+          (error.code !== 'not_found' && error.code !== 'cancelled')
         )
           throw error;
       }
     }
-    if (task.serverID) updates.delete(task.serverID);
     task.serverID = undefined;
     task.offset = 0;
   }
@@ -432,22 +373,13 @@ export function createTransfers(onerror: (message: string) => void) {
     get tasks() {
       return tasks;
     },
-    get owner() {
-      return owner;
-    },
-    get connecting() {
-      return connecting;
-    },
     get visible() {
       return visible;
     },
     set visible(value: boolean) {
       visible = value;
     },
-    connect,
-    subscribe,
-    session,
-    close,
+    clear,
     enqueue,
     download,
     pause,

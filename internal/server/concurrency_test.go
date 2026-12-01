@@ -3,16 +3,17 @@ package server_test
 import (
 	"context"
 	"fmt"
-	"net/http"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"probex/internal/protocol"
+	"probex/internal/server"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/coder/websocket/wsjson"
 )
 
 func TestIndependentCommandAndTerminal(t *testing.T) {
@@ -23,10 +24,10 @@ func TestIndependentCommandAndTerminal(t *testing.T) {
 			node := f.node()
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			endpoint := strings.Replace(f.http.URL, "http://", "ws://", 1) + "/api/nodes/" + node.ID + "/terminal"
+			endpoint := strings.Replace(f.http.URL, "http://", "ws://", 1) + "/ws/terminal/" + node.ID
 			dial := func(status int) *websocket.Conn {
 				t.Helper()
-				conn, resp, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + f.admin}}})
+				conn, resp, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{HTTPHeader: f.browserHeaders(t)})
 				if resp == nil || resp.StatusCode != status || (status == 101 && err != nil) {
 					t.Fatalf("terminal dial: status=%v err=%v", resp, err)
 				}
@@ -37,7 +38,7 @@ func TestIndependentCommandAndTerminal(t *testing.T) {
 			}
 			write := func(conn *websocket.Conn, m protocol.Message) {
 				t.Helper()
-				if err := wsjson.Write(ctx, conn, m); err != nil {
+				if err := writeTerminal(ctx, conn, m); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -46,7 +47,7 @@ func TestIndependentCommandAndTerminal(t *testing.T) {
 				var output strings.Builder
 				for !strings.Contains(output.String(), marker) {
 					var m protocol.Message
-					if err := wsjson.Read(ctx, conn, &m); err != nil {
+					if err := readTerminal(ctx, conn, &m); err != nil {
 						t.Fatal(err)
 					}
 					if m.Type == "term_exit" {
@@ -63,7 +64,7 @@ func TestIndependentCommandAndTerminal(t *testing.T) {
 				write(conn, protocol.Message{Type: "close"})
 				for {
 					var m protocol.Message
-					if err := wsjson.Read(ctx, conn, &m); err != nil {
+					if err := readTerminal(ctx, conn, &m); err != nil {
 						t.Fatal(err)
 					}
 					if m.Type == "term_exit" {
@@ -83,10 +84,10 @@ func TestIndependentCommandAndTerminal(t *testing.T) {
 			if !commandFirst {
 				command = f.command(node.ID, text, 10)
 			}
-			f.request("POST", "/api/nodes/"+node.ID+"/commands", map[string]any{"command": "echo duplicate"}, 409, nil)
+			f.rpc("commands.start", node.ID, "", map[string]any{"command": "echo duplicate"}, 409, nil)
 			closeTerminal(dial(101))
 			closeTerminal(conn)
-			f.request("POST", "/api/nodes/"+node.ID+"/commands", map[string]any{"command": "echo still-busy"}, 409, nil)
+			f.rpc("commands.start", node.ID, "", map[string]any{"command": "echo still-busy"}, 409, nil)
 			conn = dial(101)
 			write(conn, protocol.Message{Type: "input", Data: []byte("printf '\\137RELOADED\\137\\n'\n")})
 			readUntil(conn, "_RELOADED_")
@@ -112,7 +113,7 @@ func TestIndependentCommandAndTerminal(t *testing.T) {
 			readUntil(conn, "_STILL_ALIVE_")
 			closeTerminal(conn)
 			var history []protocol.Command
-			f.request("GET", "/api/nodes/"+node.ID+"/commands", nil, 200, &history)
+			f.rpc("commands.history", node.ID, "", nil, 200, &history)
 			for _, item := range history {
 				if !protocol.Terminal(item.Status) || item.StartedAt == nil {
 					t.Fatalf("unfinished history after independent cleanup: %+v", item)
@@ -129,16 +130,22 @@ func TestDisconnectPersistsOnlyCommandUnknown(t *testing.T) {
 	command := f.command(node.ID, "sleep 30", 60)
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	conn, _, err := websocket.Dial(ctx, strings.Replace(f.http.URL, "http://", "ws://", 1)+"/api/nodes/"+node.ID+"/terminal", &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + f.admin}}})
+	conn, _, err := websocket.Dial(ctx, strings.Replace(f.http.URL, "http://", "ws://", 1)+"/ws/terminal/"+node.ID, &websocket.DialOptions{HTTPHeader: f.browserHeaders(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.CloseNow()
 	f.app.Close()
 	f.stopAgent()
+	f.http.Close()
+	f.app, err = server.New(f.store, server.Config{Password: f.admin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.http = startEndpoint(t, f.app, "127.0.0.1:0", nil)
 	command = f.wait(command)
 	var history []protocol.Command
-	f.request("GET", "/api/nodes/"+node.ID+"/commands", nil, 200, &history)
+	f.rpc("commands.history", node.ID, "", nil, 200, &history)
 	if len(history) != 1 || history[0].ID != command.ID || history[0].Status != "unknown" {
 		t.Fatalf("only command must be persisted after disconnect: %+v", history)
 	}
@@ -151,30 +158,28 @@ func TestLegacyProtocolCannotEnroll(t *testing.T) {
 	var created struct {
 		Key string `json:"key"`
 	}
-	f.request("POST", "/api/nodes", map[string]string{"name": "old-client"}, 201, &created)
+	f.rpc("nodes.add", "", "", map[string]string{"name": "old-client"}, 200, &created)
 	join, err := protocol.DecodeEnrollment(created.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn, _, err := websocket.Dial(ctx, strings.Replace(f.http.URL, "http://", "ws://", 1)+"/agent", &websocket.DialOptions{HTTPHeader: http.Header{
-		"Authorization":      []string{"Bearer " + protocol.RandomID()},
-		"X-Probex-ID":        []string{join.NodeID},
-		"X-Enrollment-Token": []string{join.Token},
-	}})
+	conn, err := net.DialTimeout("tcp", f.http.Listener.Addr().String(), time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.CloseNow()
-	if err := wsjson.Write(ctx, conn, protocol.Message{Type: "hello", Version: 1, Name: "old-client", Info: &protocol.Info{}}); err != nil {
+	defer conn.Close()
+	if _, err := io.WriteString(conn, protocol.NativePreface); err != nil {
+		t.Fatal(err)
+	}
+	if err := protocol.WriteFrameJSON(conn, protocol.NativeHello{Version: 1, Purpose: "agent", NodeID: join.NodeID, Key: protocol.RandomID(), EnrollmentToken: join.Token, Name: "old-client", Info: &protocol.Info{}}); err != nil {
 		t.Fatal(err)
 	}
 	var message protocol.Message
-	err = wsjson.Read(ctx, conn, &message)
-	if websocket.CloseStatus(err) != websocket.StatusPolicyViolation || !strings.Contains(err.Error(), "upgrade server and client together") {
-		t.Fatalf("old protocol was not explicitly rejected: %v", err)
+	if err := protocol.NewNativeSession(conn).ReadJSON(ctx, &message); err != nil || message.Type != "error" || !strings.Contains(message.Error, "upgrade server and client together") {
+		t.Fatalf("old protocol accepted or missing version error: %+v, %v", message, err)
 	}
 	var nodes []protocol.Node
-	f.request("GET", "/api/nodes", nil, 200, &nodes)
+	f.rpc("nodes.list", "", "", nil, 200, &nodes)
 	if len(nodes) != 1 || nodes[0].Admission != "invited" {
 		t.Fatal("incompatible client was enrolled")
 	}

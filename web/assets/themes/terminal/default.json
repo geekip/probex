@@ -1,0 +1,47 @@
+{
+  "name": "Probex",
+  "palette": {
+    "light": {
+      "foreground": "#333333",
+      "black": "#222222",
+      "red": "#cc0000",
+      "green": "#4e9a06",
+      "yellow": "#8f5902",
+      "blue": "#3465a4",
+      "magenta": "#75507b",
+      "cyan": "#06989a",
+      "white": "#555753",
+      "brightBlack": "#555753",
+      "brightRed": "#ef2929",
+      "brightGreen": "#8ae234",
+      "brightYellow": "#c4a000",
+      "brightBlue": "#729fcf",
+      "brightMagenta": "#ad7fa8",
+      "brightCyan": "#34e2e2",
+      "brightWhite": "#555753",
+      "cursor": "#000000",
+      "selectionBackground": "#0066FF30"
+    },
+    "dark": {
+      "foreground": "#CCCCCC",
+      "black": "#242424",
+      "red": "#cc0000",
+      "green": "#4e9a06",
+      "yellow": "#c4a000",
+      "blue": "#3465a4",
+      "magenta": "#75507b",
+      "cyan": "#06989a",
+      "white": "#d3d7cf",
+      "brightBlack": "#555753",
+      "brightRed": "#ef2929",
+      "brightGreen": "#8ae234",
+      "brightYellow": "#fce94f",
+      "brightBlue": "#729fcf",
+      "brightMagenta": "#ad7fa8",
+      "brightCyan": "#34e2e2",
+      "brightWhite": "#eeeeec",
+      "cursor": "#66A3FF",
+      "selectionBackground": "#0066FF70"
+    }
+  }
+}

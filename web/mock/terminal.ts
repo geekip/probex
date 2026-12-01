@@ -1,10 +1,9 @@
 import { posix, win32 } from 'node:path';
-import type WebSocket from 'ws';
+import type { MockStreamSocket } from './streams';
 import type { Node } from '@/features/nodes/types';
-import { encode } from './data';
 
 export function terminal(
-  socket: WebSocket,
+  socket: MockStreamSocket,
   node: Node,
   release: () => void,
   initialCWD = '',
@@ -26,8 +25,7 @@ export function terminal(
       : `\x1b[32mroot@${node.name}\x1b[0m:\x1b[34m${cwd}\x1b[0m# `;
   };
   function write(text: string) {
-    if (socket.readyState === 1)
-      socket.send(JSON.stringify({ type: 'term_output', data: encode(text) }));
+    if (socket.readyState === 1) socket.send(Buffer.from(text));
   }
   function finish(code = 0) {
     if (finished) return;
@@ -195,8 +193,9 @@ export function terminal(
   write(
     `\x1b[36mProbex Mock Terminal\x1b[0m — ${node.info.platform} / ${node.info.arch}\r\n模拟会话，不执行本机或设备命令。Type help for available commands.\r\n\r\n${prompt()}`,
   );
-  socket.on('message', (raw) => {
-    const message = JSON.parse(raw.toString());
+  socket.on('message', (raw, binary) => {
+    if (!binary && raw.toString() === 'ack') return;
+    const message = binary ? { type: 'input' } : JSON.parse(raw.toString());
     if (message.type === 'close') {
       finish();
       return;
@@ -207,7 +206,7 @@ export function terminal(
       return;
     }
     if (message.type !== 'input') return;
-    const text = Buffer.from(message.data, 'base64').toString();
+    const text = raw.toString();
     if (!program && (text === '\x1b[A' || text === '\x1b[B')) {
       historyIndex = Math.max(
         0,

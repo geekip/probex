@@ -50,12 +50,17 @@ func (s *session) execute(m protocol.Message) {
 	cmd.Stdout = streamWriter{out, "stdout"}
 	cmd.Stderr = streamWriter{out, "stderr"}
 	result := protocol.Message{Type: "result", ID: m.ID}
+	// A short-lived process may write before Start returns. Announce the start
+	// before either output writer can deliver its first bytes.
+	out.mu.Lock()
 	if err := cmd.Start(); err != nil {
+		out.mu.Unlock()
 		result.Error = err.Error()
 	} else {
 		if err := s.send(protocol.Message{Type: "started", ID: m.ID}); err != nil {
 			cancel()
 		}
+		out.mu.Unlock()
 		err := cmd.Wait()
 		code := cmd.ProcessState.ExitCode()
 		result.ExitCode = &code
@@ -71,6 +76,6 @@ func (s *session) execute(m protocol.Message) {
 	result.Truncated = out.truncated
 	<-s.commandBusy
 	if err := s.send(result); err != nil {
-		s.conn.CloseNow()
+		s.conn.Close()
 	}
 }

@@ -1,16 +1,14 @@
 package files
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"probex/internal/protocol"
-	"strconv"
-	"strings"
 	"sync"
 )
 
@@ -56,186 +54,153 @@ func uploadPath(body UploadRequest) (string, error) {
 	}
 	return absolute(body.Path)
 }
-func (s *Service) createUpload(w http.ResponseWriter, r *http.Request) {
-	var body UploadRequest
-	if !decode(w, r, &body) {
-		return
-	}
+func (s *Service) createUpload(owner string, body UploadRequest) (Upload, error) {
 	p, err := uploadPath(body)
 	if err != nil || body.Size < 0 {
-		Error(w, 400, "invalid_request", "invalid upload path or size")
-		return
+		return Upload{}, failure("invalid_request", "invalid upload path or size")
 	}
 	info, err := os.Lstat(p)
 	if err == nil {
-		if !info.Mode().IsRegular() {
-			Error(w, 415, "unsupported", "upload target must be a regular file")
-			return
-		}
 		if !body.Overwrite {
-			Error(w, 409, "exists", "destination exists")
-			return
+			return Upload{}, failure("exists", "destination exists")
+		}
+		if !info.Mode().IsRegular() {
+			return Upload{}, failure("unsupported", "upload target must be a regular file")
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		fail(w, err)
-		return
+		return Upload{}, err
 	}
 	f, err := os.CreateTemp(filepath.Dir(p), ".probex-upload-*")
 	if err != nil {
-		fail(w, err)
-		return
+		return Upload{}, err
 	}
 	id := body.ID
 	if id == "" {
 		id = protocol.RandomID()
 	}
-	u := &upload{owner: r.Header.Get("X-Probex-File-Owner"), Upload: Upload{ID: id, Path: p, Size: body.Size, State: "uploading"}, file: f, temporary: f.Name(), overwrite: body.Overwrite, ifMatch: body.IfMatch, preserveLinks: body.PreserveLinks}
+	u := &upload{owner: owner, Upload: Upload{ID: id, Path: p, Size: body.Size, State: "uploading"}, file: f, temporary: f.Name(), overwrite: body.Overwrite, ifMatch: body.IfMatch, preserveLinks: body.PreserveLinks}
 	s.mu.Lock()
 	if s.closed || s.deadOwners[u.owner] || s.uploads[u.ID] != nil {
 		s.mu.Unlock()
 		if err := u.cancel(); err != nil {
-			fail(w, err)
-			return
+			return Upload{}, err
 		}
-		Error(w, 410, "cancelled", "file owner ended or upload already exists")
-		return
+		return Upload{}, failure("cancelled", "file owner ended or upload already exists")
 	}
+	snapshot := u.Upload
 	s.uploads[u.ID] = u
 	s.mu.Unlock()
-	JSON(w, 201, u.Upload)
+	return snapshot, nil
 }
-func (s *Service) uploadAPI(w http.ResponseWriter, r *http.Request, path string) {
-	id, action, _ := strings.Cut(path, "/")
+func (s *Service) uploadOp(ctx context.Context, req Request, input io.Reader) (Upload, error) {
+	id := req.ID
 	s.mu.Lock()
 	u := s.uploads[id]
 	s.mu.Unlock()
 	if u == nil {
-		Error(w, 404, "not_found", "upload not found")
-		return
+		return Upload{}, failure("not_found", "upload not found")
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if r.Header.Get("X-Probex-File-Owner") != u.owner {
-		Error(w, 403, "unauthorized", "upload owner mismatch")
-		return
+	if req.Owner != u.owner {
+		return Upload{}, failure("unauthorized", "upload owner mismatch")
 	}
-	if r.Method == "HEAD" && action == "" {
-		w.Header().Set("Upload-Offset", strconv.FormatInt(u.Offset, 10))
-		w.Header().Set("Upload-Length", strconv.FormatInt(u.Size, 10))
-		w.Header().Set("Upload-State", u.State)
-		w.WriteHeader(200)
-		return
+	if req.Op == "upload.status" {
+		return u.Upload, nil
 	}
-	if r.Method == "DELETE" && action == "" {
+	if req.Op == "upload.cancel" {
 		if err := u.cancel(); err != nil {
-			fail(w, err)
-			return
+			return Upload{}, err
 		}
 		s.mu.Lock()
 		delete(s.uploads, id)
 		s.mu.Unlock()
-		JSON(w, 200, map[string]bool{"ok": true})
-		return
+		return u.Upload, nil
 	}
 	if u.State != "uploading" {
-		Error(w, 409, "invalid_state", "upload is "+u.State)
-		return
+		return Upload{}, failure("invalid_state", "upload is "+u.State)
 	}
-	if r.Method == "PATCH" && action == "" {
-		offset, err := strconv.ParseInt(r.Header.Get("Upload-Offset"), 10, 64)
-		if err != nil || offset != u.Offset {
-			Error(w, 409, "offset_conflict", "upload offset does not match")
-			return
+	if req.Op == "upload.write" {
+		if req.Offset != u.Offset {
+			return Upload{}, failure("offset_conflict", "upload offset does not match")
 		}
-		if r.ContentLength < 0 || r.ContentLength > UploadChunk || r.ContentLength > u.Size-u.Offset {
-			Error(w, 400, "invalid_request", "chunk length is unknown or exceeds remaining size/8MiB")
-			return
+		if req.Length < 0 || req.Length > UploadChunk || req.Length > u.Size-u.Offset {
+			return Upload{}, failure("invalid_request", "chunk length is unknown or exceeds remaining size/8MiB")
 		}
-		n, err := io.CopyN(u.file, r.Body, r.ContentLength)
+		n, err := io.CopyN(u.file, input, req.Length)
 		u.Offset += n
 		if err != nil {
-			fail(w, err)
-			return
+			return Upload{}, err
 		}
-		w.Header().Set("Upload-Offset", strconv.FormatInt(u.Offset, 10))
-		JSON(w, 200, u.Upload)
-		return
+		return u.Upload, nil
 	}
-	if r.Method == "POST" && action == "commit" {
+	if req.Op == "upload.commit" {
 		if u.Offset != u.Size {
-			Error(w, 409, "size_mismatch", "upload is incomplete")
-			return
+			return Upload{}, failure("size_mismatch", "upload is incomplete")
 		}
 		s.mutations.Lock()
 		defer s.mutations.Unlock()
 		info, err := os.Lstat(u.Path)
 		if err == nil && (!u.overwrite || !info.Mode().IsRegular()) {
-			Error(w, 409, "exists", "destination already exists or is not a regular file")
-			return
+			return Upload{}, failure("exists", "destination already exists or is not a regular file")
 		}
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			fail(w, err)
-			return
+			return Upload{}, err
 		}
 		if u.ifMatch != "" {
 			version, err := FileHash(u.Path)
 			if err != nil {
-				fail(w, err)
-				return
+				return Upload{}, err
 			}
 			if version != u.ifMatch {
-				Error(w, 409, "version_conflict", "file changed since it was opened")
-				return
+				return Upload{}, failure("version_conflict", "file changed since it was opened")
 			}
 		}
 		var count uint64
 		if u.preserveLinks && info != nil {
 			count, err = hardLinks(u.Path, info)
 			if err != nil {
-				fail(w, err)
-				return
+				return Upload{}, err
 			}
 		}
 		if info != nil && count <= 1 {
 			if err := preserveOwner(u.file, info); err != nil {
-				fail(w, err)
-				return
+				return Upload{}, err
 			}
 			if err := u.file.Chmod(info.Mode().Perm()); err != nil {
-				fail(w, err)
-				return
+				return Upload{}, err
 			}
 			if err := preserveAccessACL(u.file, u.Path); err != nil {
-				fail(w, err)
-				return
+				return Upload{}, err
 			}
 		}
+		if err := ctx.Err(); err != nil {
+			return Upload{}, err
+		}
 		if err := u.file.Sync(); err != nil {
-			fail(w, err)
-			return
+			return Upload{}, err
 		}
 		closeErr := u.file.Close()
 		u.file = nil
 		if closeErr != nil {
 			u.State = "failed"
-			fail(w, closeErr)
-			return
+			return Upload{}, closeErr
 		}
 		if count > 1 {
 			err = commitLinkedFile(u.temporary, u.Path)
+		} else if !u.overwrite {
+			err = renameExclusive(u.temporary, u.Path)
 		} else {
 			err = os.Rename(u.temporary, u.Path)
 		}
 		if err != nil {
 			u.State = "failed"
-			fail(w, err)
-			return
+			return Upload{}, err
 		}
 		u.State = "completed"
-		JSON(w, 200, u.Upload)
-		return
+		return u.Upload, nil
 	}
-	Error(w, 405, "invalid_request", "method not allowed")
+	return Upload{}, failure("invalid_request", "unknown upload operation")
 }
 func FileHash(path string) (string, error) {
 	f, err := os.Open(path)
@@ -250,10 +215,9 @@ func FileHash(path string) (string, error) {
 	return "\"" + hex.EncodeToString(h.Sum(nil)) + "\"", nil
 }
 
-func (s *Service) cancelOwner(w http.ResponseWriter, r *http.Request, id string) {
+func (s *Service) cancelOwner(id string) error {
 	if id == "" {
-		Error(w, 400, "invalid_request", "owner required")
-		return
+		return failure("invalid_request", "owner required")
 	}
 	s.mu.Lock()
 	s.deadOwners[id] = true
@@ -277,9 +241,5 @@ func (s *Service) cancelOwner(w http.ResponseWriter, r *http.Request, id string)
 			s.mu.Unlock()
 		}
 	}
-	if err := errors.Join(failures...); err != nil {
-		fail(w, err)
-		return
-	}
-	JSON(w, 200, map[string]bool{"ok": true})
+	return errors.Join(failures...)
 }

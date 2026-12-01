@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net/http"
 	"os"
 	"path/filepath"
 	"probex/internal/protocol"
@@ -90,82 +89,48 @@ func Resolve(path string) (Entry, error) {
 	}
 }
 
-func (s *Service) links(w http.ResponseWriter, r *http.Request) {
-	if r.Method == "GET" {
-		p, err := absolute(r.URL.Query().Get("path"))
-		if err != nil {
-			fail(w, err)
-			return
-		}
-		l, err := inspectLink(p)
-		if err != nil {
-			fail(w, err)
-			return
-		}
-		JSON(w, 200, l)
-		return
-	}
-	if r.Method != "POST" && r.Method != "PUT" {
-		Error(w, 405, "invalid_request", "method not allowed")
-		return
-	}
-	var body struct {
-		Path        string `json:"path"`
-		Destination string `json:"destination"`
-		Target      string `json:"target"`
-		Hard        bool   `json:"hard"`
-	}
-	if !decode(w, r, &body) {
-		return
-	}
-	p, err := absolute(body.Path)
+func (s *Service) writeLink(req Request) (any, error) {
+	p, err := absolute(req.Path)
 	if err != nil {
-		fail(w, err)
-		return
+		return nil, err
 	}
 	s.mutations.Lock()
 	defer s.mutations.Unlock()
 	destination := p
 	var original Link
-	if r.Method == "PUT" {
+	if req.Op == "link.edit" {
 		original, err = inspectLink(p)
 		if err != nil {
-			fail(w, err)
-			return
+			return nil, err
 		}
 		if original.Kind == "" {
-			Error(w, 400, "invalid_request", "path is not a link")
-			return
+			return nil, failure("invalid_request", "path is not a link")
 		}
-		if body.Destination != "" {
-			destination, err = absolute(body.Destination)
+		if req.Destination != "" {
+			destination, err = absolute(req.Destination)
 			if err != nil {
-				fail(w, err)
-				return
+				return nil, err
 			}
 		}
 	}
-	if r.Method == "POST" || destination != p {
+	if req.Op == "link.create" || destination != p {
 		if _, err := os.Lstat(destination); err == nil {
-			Error(w, 409, "exists", "destination exists")
-			return
+			return nil, failure("exists", "destination exists")
 		} else if !errors.Is(err, os.ErrNotExist) {
-			fail(w, err)
-			return
+			return nil, err
 		}
 	}
-	target := body.Target
+	target := req.Target
 	// Hard links have no distinguished original pathname. Empty target keeps
 	// the current shared file when only renaming an existing hard link.
-	if target == "" && body.Hard && original.Hard {
+	if target == "" && req.Hard && original.Hard {
 		target = p
 	}
 	if target == "" {
-		Error(w, 400, "invalid_request", "target path is required")
-		return
+		return nil, failure("invalid_request", "target path is required")
 	}
 	temp := filepath.Join(filepath.Dir(destination), ".probex-link-"+protocol.RandomID())
-	if !body.Hard && isShortcut(destination) {
+	if !req.Hard && isShortcut(destination) {
 		temp += ".lnk"
 	}
 	defer func() {
@@ -173,25 +138,18 @@ func (s *Service) links(w http.ResponseWriter, r *http.Request) {
 			log.Printf("remove temporary link %s: %v", temp, err)
 		}
 	}()
-	if err := createLink(temp, target, destination, body.Hard, original); err != nil {
-		fail(w, err)
-		return
+	if err := createLink(temp, target, destination, req.Hard, original); err != nil {
+		return nil, err
 	}
-	if err := replaceLink(temp, destination, r.Method == "PUT" && destination == p); err != nil {
-		fail(w, err)
-		return
+	if err := replaceLink(temp, destination, req.Op == "link.edit" && destination == p); err != nil {
+		return nil, err
 	}
-	if r.Method == "PUT" && destination != p {
+	if req.Op == "link.edit" && destination != p {
 		if err := os.Remove(p); err != nil {
-			fail(w, err)
-			return
+			return nil, err
 		}
 	}
-	status := 201
-	if r.Method == "PUT" {
-		status = 200
-	}
-	JSON(w, status, map[string]string{"path": destination})
+	return map[string]string{"path": destination}, nil
 }
 
 func createLink(temp, target, destination string, hard bool, original Link) error {

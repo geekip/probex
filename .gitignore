@@ -21,6 +21,7 @@ pnpm-lock.yaml
 *.db-shm
 *.db-wal
 *.token
+/config.json
 *.key
 *.pem
 *.tsbuildinfo

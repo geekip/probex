@@ -2,7 +2,6 @@ package server_test
 
 import (
 	"context"
-	"net/http"
 	"os"
 	"path/filepath"
 	"probex/internal/protocol"
@@ -13,7 +12,6 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/coder/websocket/wsjson"
 )
 
 func TestClearHistoryPreservesTerminalAndOtherNodes(t *testing.T) {
@@ -24,35 +22,35 @@ func TestClearHistoryPreservesTerminalAndOtherNodes(t *testing.T) {
 	var other struct {
 		Node protocol.Node `json:"node"`
 	}
-	f.request("POST", "/api/nodes", map[string]string{"name": "other"}, 201, &other)
+	f.rpc("nodes.add", "", "", map[string]string{"name": "other"}, 200, &other)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	conn, _, err := websocket.Dial(ctx, strings.Replace(f.http.URL, "http://", "ws://", 1)+"/api/nodes/"+node.ID+"/terminal", &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + f.admin}}})
+	conn, _, err := websocket.Dial(ctx, strings.Replace(f.http.URL, "http://", "ws://", 1)+"/ws/terminal/"+node.ID, &websocket.DialOptions{HTTPHeader: f.browserHeaders(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.CloseNow()
-	f.request("DELETE", "/api/nodes/"+node.ID+"/commands", nil, 200, nil)
+	f.rpc("commands.clear", node.ID, "", nil, 200, nil)
 	var records []protocol.Command
-	f.request("GET", "/api/nodes/"+node.ID+"/commands", nil, 200, &records)
+	f.rpc("commands.history", node.ID, "", nil, 200, &records)
 	if len(records) != 0 {
 		t.Fatal("history not cleared", records)
 	}
-	f.request("GET", "/api/commands/"+first.ID, nil, 404, nil)
-	f.request("GET", "/api/nodes/"+other.Node.ID, nil, 200, nil)
-	if err := wsjson.Write(ctx, conn, protocol.Message{Type: "input", Data: []byte("printf '\\137AFTER_CLEAR\\137\\n'\n")}); err != nil {
+	f.rpc("commands.get", "", first.ID, nil, 404, nil)
+	f.rpc("nodes.get", other.Node.ID, "", nil, 200, nil)
+	if err := writeTerminal(ctx, conn, protocol.Message{Type: "input", Data: []byte("printf '\\137AFTER_CLEAR\\137\\n'\n")}); err != nil {
 		t.Fatal(err)
 	}
 	output := ""
 	for !strings.Contains(output, "_AFTER_CLEAR_") {
 		var message protocol.Message
-		if err := wsjson.Read(ctx, conn, &message); err != nil {
+		if err := readTerminal(ctx, conn, &message); err != nil {
 			t.Fatal(err)
 		}
 		output += string(message.Data)
 	}
 	command := f.command(node.ID, "sleep 1; printf AFTER_CLEAR", 5)
-	f.request("DELETE", "/api/nodes/"+node.ID+"/commands", nil, 200, &records)
+	f.rpc("commands.clear", node.ID, "", nil, 200, &records)
 	if len(records) != 1 || records[0].ID != command.ID {
 		t.Fatal("running command was cleared", records)
 	}
@@ -60,27 +58,26 @@ func TestClearHistoryPreservesTerminalAndOtherNodes(t *testing.T) {
 	if command.Status != "succeeded" || string(command.Stdout) != "AFTER_CLEAR" {
 		t.Fatal(command)
 	}
-	f.request("GET", "/api/nodes/"+node.ID+"/commands", nil, 200, &records)
+	f.rpc("commands.history", node.ID, "", nil, 200, &records)
 	if len(records) != 1 || records[0].ID != command.ID {
 		t.Fatal("terminal recorded or cleared records recreated", records)
 	}
-	f.request("DELETE", "/api/nodes/"+node.ID+"/commands", nil, 200, nil)
-	f.request("GET", "/api/commands/"+command.ID, nil, 404, nil)
+	f.rpc("commands.clear", node.ID, "", nil, 200, nil)
+	f.rpc("commands.get", "", command.ID, nil, 404, nil)
 }
 
 func TestDeletedPendingIdentityCannotResubmit(t *testing.T) {
 	f := newFixture(t, true)
 	key := protocol.RandomID()
-	pending := candidate(f, "POST", "", key, "pending", 202)
-	f.request("DELETE", "/api/nodes/"+pending.ID, nil, 200, nil)
-	candidate(f, "POST", pending.ID, key, "pending", 403)
-	candidate(f, "GET", pending.ID, key, "", 403)
+	pending := candidate(f, "", key, "pending", "review")
+	f.rpc("nodes.remove", pending.ID, "", nil, 200, nil)
+	candidate(f, pending.ID, key, "pending", "error")
 	var nodes []protocol.Node
-	f.request("GET", "/api/nodes", nil, 200, &nodes)
+	f.rpc("nodes.list", "", "", nil, 200, &nodes)
 	if len(nodes) != 0 {
 		t.Fatal("deleted profile recreated node", nodes)
 	}
-	next := candidate(f, "POST", "", protocol.RandomID(), "pending", 202)
+	next := candidate(f, "", protocol.RandomID(), "pending", "review")
 	if next.ID == pending.ID {
 		t.Fatal("deleted ID reused")
 	}
@@ -107,9 +104,9 @@ func TestDeleteActiveCommandStopsProcessAndRemovesHistory(t *testing.T) {
 	if pid == 0 {
 		t.Fatal("command did not start")
 	}
-	f.request("DELETE", "/api/nodes/"+node.ID, nil, 200, nil)
-	f.request("GET", "/api/nodes/"+node.ID, nil, 404, nil)
-	f.request("GET", "/api/commands/"+command.ID, nil, 404, nil)
+	f.rpc("nodes.remove", node.ID, "", nil, 200, nil)
+	f.rpc("nodes.get", node.ID, "", nil, 404, nil)
+	f.rpc("commands.get", "", command.ID, nil, 404, nil)
 	select {
 	case err := <-f.done:
 		if err == nil {
@@ -123,7 +120,7 @@ func TestDeleteActiveCommandStopsProcessAndRemovesHistory(t *testing.T) {
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if syscall.Kill(pid, 0) == syscall.ESRCH {
-			f.request("GET", "/api/commands/"+command.ID, nil, 404, nil)
+			f.rpc("commands.get", "", command.ID, nil, 404, nil)
 			return
 		}
 		time.Sleep(10 * time.Millisecond)

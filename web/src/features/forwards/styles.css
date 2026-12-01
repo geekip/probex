@@ -113,9 +113,9 @@
 .forward-form {
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 14px;
 }
-.forward-form > input,
+.forward-form input,
 .forward-select {
   display: flex;
   align-items: center;
@@ -141,5 +141,5 @@
   margin: 0;
 }
 .forward-form .dialog-actions {
-  margin-top: 10px;
+  margin-top: 4px;
 }

@@ -15,7 +15,7 @@ func TestSessionCookieTransportAndLogout(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	app, err := New(store, Config{AdminToken: "test-admin"})
+	app, err := New(store, Config{Password: "test-admin"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +34,11 @@ func TestSessionCookieTransportAndLogout(t *testing.T) {
 				r := httptest.NewRequest(method, "http://probex.test"+path, bytes.NewBufferString(body))
 				r.RemoteAddr = test.remote
 				r.Header.Set("X-Forwarded-Proto", test.forwarded)
-				r.Header.Set("Origin", "http://probex.test")
+				origin := "http://probex.test"
+				if test.secure {
+					origin = "https://probex.test"
+				}
+				r.Header.Set("Origin", origin)
 				if test.tls {
 					r.TLS = &tls.ConnectionState{}
 				}
@@ -45,7 +49,7 @@ func TestSessionCookieTransportAndLogout(t *testing.T) {
 				app.Handler().ServeHTTP(w, r)
 				return w
 			}
-			login := request("POST", "/api/login", `{"token":"test-admin"}`, nil)
+			login := request("POST", "/api/login", `{"password":"test-admin"}`, nil)
 			if login.Code != 200 {
 				t.Fatal(login.Code, login.Body.String())
 			}
@@ -61,10 +65,10 @@ func TestSessionCookieTransportAndLogout(t *testing.T) {
 			if cookie.Name != wantName || cookie.Secure != test.secure || !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode || cookie.Path != "/" || cookie.MaxAge != 43200 {
 				t.Fatal("incorrect cookie attributes", cookie)
 			}
-			if got := request("GET", "/api/nodes", "", cookie); got.Code != 200 {
+			if got := request("GET", "/api/downloads/test", "", cookie); got.Code != 410 {
 				t.Fatal("valid session rejected", got.Code, got.Body.String())
 			}
-			if got := request("GET", "/api/nodes", "", &http.Cookie{Name: otherName, Value: cookie.Value}); got.Code != 401 {
+			if got := request("GET", "/api/downloads/test", "", &http.Cookie{Name: otherName, Value: cookie.Value}); got.Code != 401 {
 				t.Fatal("cookie for other transport accepted", got.Code)
 			}
 			logout := request("POST", "/api/logout", "", cookie)
@@ -75,7 +79,7 @@ func TestSessionCookieTransportAndLogout(t *testing.T) {
 			if len(removed) != 1 || removed[0].Name != cookie.Name || removed[0].MaxAge != -1 || removed[0].Secure != cookie.Secure {
 				t.Fatal("logout did not remove the matching cookie", removed)
 			}
-			if got := request("GET", "/api/nodes", "", cookie); got.Code != 401 {
+			if got := request("GET", "/api/downloads/test", "", cookie); got.Code != 401 {
 				t.Fatal("logout did not revoke session", got.Code)
 			}
 		})

@@ -2,27 +2,28 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"probex/internal/files"
 	"probex/internal/protocol"
 	"strings"
 	"time"
 )
 
+const blobDownloadLimit int64 = 32 << 20
+
 type download struct {
-	ID     string `json:"id"`
-	NodeID string `json:"node_id"`
-	Path   string `json:"path"`
-	Size   int64  `json:"size"`
-	Offset int64  `json:"offset"`
-	State  string `json:"state"`
-	Error  string `json:"error,omitempty"`
+	Transport string `json:"transport"`
+	ID        string `json:"id"`
+	NodeID    string `json:"node_id"`
+	Path      string `json:"path"`
+	Size      int64  `json:"size"`
+	Offset    int64  `json:"offset"`
+	State     string `json:"state"`
+	Error     string `json:"error,omitempty"`
 }
 type downloadTask struct {
 	data     download
@@ -32,22 +33,6 @@ type downloadTask struct {
 	stopPeer func() bool
 	claimed  bool
 	resume   chan struct{}
-}
-
-func downloadError(w http.ResponseWriter, response *http.Response) {
-	status := response.StatusCode
-	if status < 400 {
-		status = http.StatusBadGateway
-	}
-	var problem struct {
-		Code  string `json:"code"`
-		Error string `json:"error"`
-	}
-	if err := json.NewDecoder(io.LimitReader(response.Body, protocol.MaxMessage)).Decode(&problem); err != nil || problem.Code == "" || problem.Error == "" {
-		problem.Code, problem.Error = "download_failed", fmt.Sprintf("node file response %d", response.StatusCode)
-	}
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	files.Error(w, status, problem.Code, problem.Error)
 }
 
 func (s *Server) downloadEvent(task *downloadTask) {
@@ -72,135 +57,168 @@ func (s *Server) failDownload(task *downloadTask, err error) {
 	task.stopPeer()
 	s.downloadEvent(task)
 }
-func (s *Server) createDownload(w http.ResponseWriter, r *http.Request, nodeID string) {
-	owner := s.requestFileOwner(w, r)
-	if owner == nil {
-		return
-	}
-	var body struct {
-		Path string `json:"path"`
-	}
-	if !decode(w, r, &body) {
-		return
-	}
+func (s *Server) grantDownload(ctx context.Context, owner *fileOwner, nodeID, path string) (download, error) {
 	s.mu.Lock()
 	p := s.peers[nodeID]
 	s.mu.Unlock()
 	if p == nil {
-		files.Error(w, 409, "node_offline", "node offline")
-		return
+		return download{}, operationError(409, "node_offline", "node offline")
 	}
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	stopOwner := context.AfterFunc(owner.ctx, cancel)
-	defer stopOwner()
-	response, err := s.agentFileRequest(ctx, nodeID, "GET", "stat?path="+url.QueryEscape(body.Path), owner.id, nil, nil, 0)
+	meta, body, err := s.callFile(ctx, nodeID, files.Request{Op: "read.info", Path: path, Owner: owner.id}, nil)
 	if err != nil {
-		files.Error(w, 502, "node_unavailable", err.Error())
-		return
+		return download{}, operationError(502, "node_unavailable", err.Error())
 	}
-	defer response.Body.Close()
-	if response.StatusCode != 200 {
-		downloadError(w, response)
-		return
+	body.Close()
+	if f := meta.Failure; f != nil {
+		return download{}, operationError(f.HTTPStatus(), f.Code, f.Message)
 	}
-	var entry files.Entry
-	if err := json.NewDecoder(io.LimitReader(response.Body, protocol.MaxMessage)).Decode(&entry); err != nil {
-		files.Error(w, 502, "invalid_response", err.Error())
-		return
-	}
-	if entry.Type != "file" || entry.Size == nil {
-		files.Error(w, 400, "unsupported", "browser downloads require a regular file; use probexd cp -r for a directory")
-		return
+	mode := "websocket"
+	if meta.Size > blobDownloadLimit {
+		mode = "http"
 	}
 	taskCtx, taskCancel := context.WithCancel(owner.ctx)
-	task := &downloadTask{data: download{ID: protocol.RandomID(), NodeID: nodeID, Path: entry.Path, Size: *entry.Size, State: "queued"}, owner: owner, ctx: taskCtx, cancel: taskCancel}
+	snapshot := download{ID: protocol.RandomID(), NodeID: nodeID, Path: path, Size: meta.Size, State: "queued", Transport: mode}
+	task := &downloadTask{data: snapshot, owner: owner, ctx: taskCtx, cancel: taskCancel}
 	s.filesMu.Lock()
 	if owner.ctx.Err() != nil {
 		s.filesMu.Unlock()
 		taskCancel()
-		files.Error(w, 410, "cancelled", "file session ended")
-		return
+		return download{}, operationError(410, "cancelled", "file session ended")
 	}
 	owner.nodes[nodeID] = true
-	s.downloads[task.data.ID] = task
+	s.downloads[snapshot.ID] = task
 	task.stopPeer = context.AfterFunc(p.ctx, func() {
-		s.filesMu.Lock()
-		if s.downloads[task.data.ID] == task && task.data.State != "completed" {
-			task.data.State, task.data.Error = "failed", "node disconnected"
+		s.failDownload(task, errors.New("node disconnected"))
+		task.cancel()
+	})
+	s.filesMu.Unlock()
+	return snapshot, nil
+}
+
+func (s *Server) webOperation(ctx context.Context, owner *fileOwner, req rpcRequest) (any, error) {
+	switch req.Method {
+	case "security.get", "security.password.update", "security.2fa.setup", "security.2fa.enable", "security.2fa.disable":
+		return s.securityOperation(owner, req)
+	case "downloads.create":
+		var params struct {
+			Path string `json:"path"`
 		}
+		if err := req.decode(&params); err != nil {
+			return nil, err
+		}
+		if params.Path == "" {
+			return nil, operationError(400, "invalid_path", "path required")
+		}
+		return s.grantDownload(ctx, owner, req.Node, params.Path)
+	case "downloads.pause", "downloads.resume", "downloads.status", "downloads.cancel":
+		return s.controlDownload(owner, req.Target, strings.TrimPrefix(req.Method, "downloads."))
+	default:
+		return s.operation(req)
+	}
+}
+
+func (s *Server) controlDownload(owner *fileOwner, id, action string) (download, error) {
+	s.filesMu.Lock()
+	task := s.downloads[id]
+	if task == nil || task.owner != owner {
+		s.filesMu.Unlock()
+		return download{}, operationError(404, "not_found", "download not found for this file session")
+	}
+	if action == "status" {
+		snap := task.data
+		s.filesMu.Unlock()
+		return snap, nil
+	}
+	if action == "cancel" {
+		delete(s.downloads, id)
+		snap := task.data
 		s.filesMu.Unlock()
 		task.cancel()
-		s.downloadEvent(task)
-	})
-	snapshot := task.data
+		task.stopPeer()
+		return snap, nil
+	}
+	if task.data.State == "failed" || task.data.State == "completed" || task.ctx.Err() != nil {
+		s.filesMu.Unlock()
+		return download{}, operationError(409, "transfer_ended", "download ended; create a new download")
+	}
+	if action == "pause" && task.resume == nil {
+		task.resume = make(chan struct{})
+		task.data.State = "paused"
+	}
+	if action == "resume" && task.resume != nil {
+		close(task.resume)
+		task.resume = nil
+		task.data.State = "queued"
+		if task.claimed {
+			task.data.State = "downloading"
+		}
+	}
+	snap := task.data
 	s.filesMu.Unlock()
-	files.JSON(w, 201, snapshot)
 	s.downloadEvent(task)
+	return snap, nil
+}
+
+// A small download grant is consumed exactly once by the page that requested it.
+func (s *Server) openBlobDownload(ctx context.Context, owner *fileOwner, node, id string) (files.Reply, io.ReadCloser, error) {
+	s.filesMu.Lock()
+	task := s.downloads[id]
+	if task == nil || task.owner != owner || task.data.NodeID != node || task.data.Transport != "websocket" {
+		s.filesMu.Unlock()
+		return files.Reply{}, nil, operationError(404, "not_found", "download grant not found")
+	}
+	delete(s.downloads, id)
+	snap := task.data
+	s.filesMu.Unlock()
+	task.stopPeer()
+	task.cancel()
+	if snap.State == "failed" {
+		return files.Reply{}, nil, operationError(409, "node_offline", "node disconnected")
+	}
+	reply, body, err := s.callFile(ctx, node, files.Request{Op: "read", Path: snap.Path, Owner: owner.id}, nil)
+	if err != nil {
+		return files.Reply{}, nil, operationError(502, "node_unavailable", err.Error())
+	}
+	if reply.Failure == nil && (reply.Size != snap.Size || reply.Length != snap.Size) {
+		body.Close()
+		return files.Reply{}, nil, operationError(409, "file_changed", "file size changed; create a new download")
+	}
+	return reply, body, nil
 }
 func (s *Server) downloadAPI(w http.ResponseWriter, r *http.Request, path string) {
 	owner := s.requestFileOwner(w, r)
 	if owner == nil {
 		return
 	}
-	id, action, _ := strings.Cut(path, "/")
+	if r.Method != "GET" && r.Method != "HEAD" {
+		fileProblem(w, r, 405, "invalid_request", "method not allowed")
+		return
+	}
 	s.filesMu.Lock()
-	task := s.downloads[id]
-	if task == nil || task.owner != owner {
+	task := s.downloads[path]
+	if task == nil || task.owner != owner || task.data.Transport != "http" {
 		s.filesMu.Unlock()
-		files.Error(w, 404, "not_found", "download not found for this file session")
+		fileProblem(w, r, 404, "not_found", "attachment not found for this file session")
 		return
 	}
-	if action == "" && r.Method == "HEAD" {
-		snapshot := task.data
+	snapshot := task.data
+	if r.Method == "HEAD" || r.Header.Get("Range") != "" {
 		s.filesMu.Unlock()
-		w.Header().Set("Download-Offset", fmt.Sprint(snapshot.Offset))
-		w.Header().Set("Download-Length", fmt.Sprint(snapshot.Size))
-		w.Header().Set("Download-State", snapshot.State)
-		w.WriteHeader(200)
-		return
-	}
-	if action == "" && r.Method == "DELETE" {
-		delete(s.downloads, id)
-		s.filesMu.Unlock()
-		task.cancel()
-		task.stopPeer()
-		files.JSON(w, 200, map[string]bool{"ok": true})
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		stop := context.AfterFunc(task.ctx, cancel)
+		defer stop()
+		s.serveDownloadRange(ctx, w, r, task, snapshot)
 		return
 	}
 	if task.data.State == "failed" || task.data.State == "completed" || task.ctx.Err() != nil {
 		s.filesMu.Unlock()
-		files.Error(w, 409, "transfer_ended", "download ended; create a new download to start again")
+		fileProblem(w, r, 409, "transfer_ended", "download ended; create a new download")
 		return
 	}
-	if r.Method == "POST" && (action == "pause" || action == "resume") {
-		if action == "pause" && task.resume == nil {
-			task.resume = make(chan struct{})
-			task.data.State = "paused"
-		}
-		if action == "resume" && task.resume != nil {
-			close(task.resume)
-			task.resume = nil
-			if task.claimed {
-				task.data.State = "downloading"
-			} else {
-				task.data.State = "queued"
-			}
-		}
-		snapshot := task.data
+	if task.claimed {
 		s.filesMu.Unlock()
-		files.JSON(w, 200, snapshot)
-		s.downloadEvent(task)
-		return
-	}
-	if r.Method != "GET" || action != "" {
-		s.filesMu.Unlock()
-		files.Error(w, 405, "invalid_request", "method not allowed")
-		return
-	}
-	if task.claimed || r.Header.Get("Range") != "" {
-		s.filesMu.Unlock()
-		files.Error(w, 409, "transfer_ended", "download response cannot be reopened or resumed; create a new download")
+		fileProblem(w, r, 409, "transfer_ended", "download response cannot be reopened or resumed; create a new download")
 		return
 	}
 	task.claimed = true
@@ -210,6 +228,28 @@ func (s *Server) downloadAPI(w http.ResponseWriter, r *http.Request, path string
 	s.filesMu.Unlock()
 	s.serveDownload(w, r, task)
 }
+func (s *Server) serveDownloadRange(ctx context.Context, w http.ResponseWriter, r *http.Request, task *downloadTask, snap download) {
+	req := files.Request{Op: "read.info", Path: snap.Path, Owner: task.owner.id}
+	reply, body, err := s.callFile(ctx, snap.NodeID, req, nil)
+	if err != nil {
+		fileProblem(w, r, 502, "node_unavailable", err.Error())
+		return
+	}
+	body.Close()
+	if f := reply.Failure; f != nil {
+		writeHTTPFileFailure(w, r, *f)
+		return
+	}
+	if reply.Size != snap.Size || reply.Modified == nil {
+		fileProblem(w, r, 409, "file_changed", "file changed before download")
+		return
+	}
+	fileAttachment(w, snap.Path)
+	f := &remoteFile{ctx: ctx, server: s, node: snap.NodeID, request: req, size: snap.Size}
+	defer f.close()
+	http.ServeContent(w, r, snap.Path, *reply.Modified, f)
+}
+
 func (s *Server) waitDownload(ctx context.Context, task *downloadTask) error {
 	for {
 		if err := ctx.Err(); err != nil {
@@ -243,22 +283,22 @@ func (s *Server) serveDownload(w http.ResponseWriter, r *http.Request, task *dow
 	s.filesMu.Lock()
 	snapshot := task.data
 	s.filesMu.Unlock()
-	response, err := s.agentFileRequest(ctx, snapshot.NodeID, "GET", "file?path="+url.QueryEscape(snapshot.Path), task.owner.id, nil, nil, 0)
+	reply, body, err := s.callFile(ctx, snapshot.NodeID, files.Request{Op: "read", Path: snapshot.Path, Owner: task.owner.id}, nil)
 	if err != nil {
 		s.failDownload(task, err)
-		files.Error(w, 502, "node_unavailable", err.Error())
+		fileProblem(w, r, 502, "node_unavailable", err.Error())
 		return
 	}
-	defer response.Body.Close()
-	if response.StatusCode != 200 {
-		s.failDownload(task, fmt.Errorf("node file response %d", response.StatusCode))
-		downloadError(w, response)
+	defer body.Close()
+	if f := reply.Failure; f != nil {
+		s.failDownload(task, errors.New(f.Message))
+		writeHTTPFileFailure(w, r, *f)
 		return
 	}
-	if response.ContentLength != snapshot.Size {
+	if reply.Size != snapshot.Size || reply.Length != snapshot.Size {
 		err = errors.New("file length changed before download; create a new download")
 		s.failDownload(task, err)
-		files.Error(w, 409, "file_changed", err.Error())
+		fileProblem(w, r, 409, "file_changed", err.Error())
 		return
 	}
 	fileAttachment(w, snapshot.Path)
@@ -275,7 +315,7 @@ func (s *Server) serveDownload(w http.ResponseWriter, r *http.Request, task *dow
 		if err = s.waitDownload(ctx, task); err != nil {
 			break
 		}
-		n, readErr := response.Body.Read(data)
+		n, readErr := body.Read(data)
 		if n > 0 {
 			if err = s.waitDownload(ctx, task); err != nil {
 				break

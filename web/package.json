@@ -21,6 +21,7 @@
     "@interactjs/actions": "1.10.29",
     "@interactjs/auto-start": "1.10.29",
     "@interactjs/interact": "1.10.29",
+    "@lezer/highlight": "1.2.5",
     "@lucide/svelte": "1.69.0",
     "@xterm/addon-fit": "0.11.0",
     "@xterm/addon-search": "0.16.0",

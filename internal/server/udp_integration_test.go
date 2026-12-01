@@ -1,11 +1,10 @@
 package server_test
 
 import (
-	"bufio"
 	"bytes"
 	"fmt"
+	"io"
 	"net"
-	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"probex/internal/server"
@@ -74,15 +73,15 @@ func TestUDPForwardSourcesEmptyLargeBurstAndReconnection(t *testing.T) {
 	address := freeForwardAddress(t)
 	tcpTarget := httptest.NewServer(nil)
 	defer tcpTarget.Close()
-	f.request("POST", "/api/forwards", forwardBody(node.ID, address, strings.TrimPrefix(tcpTarget.URL, "http://")), 201, nil)
+	f.rpc("forwards.create", "", "", forwardBody(node.ID, address, strings.TrimPrefix(tcpTarget.URL, "http://")), 200, nil)
 	body := forwardBody(node.ID, address, target.LocalAddr().String())
 	body["protocol"] = "udp"
 	var mapping server.Forward
-	f.request("POST", "/api/forwards", body, 201, &mapping)
+	f.rpc("forwards.create", "", "", body, 200, &mapping)
 	if mapping.Status != "ready" {
 		t.Fatal(mapping)
 	}
-	f.request("POST", "/api/forwards", body, 409, nil)
+	f.rpc("forwards.create", "", "", body, 409, nil)
 	a, b := udpClient(t, address), udpClient(t, address)
 	identityA, err := udpExchange(a, []byte("identify-a"))
 	if err != nil {
@@ -156,24 +155,24 @@ func TestUDPForwardSourcesEmptyLargeBurstAndReconnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.app, err = server.New(f.store, server.Config{AdminToken: f.admin})
+	f.app, err = server.New(f.store, server.Config{Password: f.admin})
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.http = httptest.NewServer(f.app.Handler())
+	f.http = startEndpoint(t, f.app, "127.0.0.1:0", nil)
 	f.startAgent()
 	f.node()
 	if got, err := udpExchange(b, []byte("after-restart")); err != nil || string(got) != "after-restart" {
 		t.Fatal(string(got), err)
 	}
-	f.request("DELETE", "/api/forwards/"+mapping.ID, nil, 200, nil)
+	f.rpc("forwards.remove", "", mapping.ID, nil, 200, nil)
 	listen, err := net.ListenPacket("udp", address)
 	if err != nil {
 		t.Fatal("UDP listener retained", err)
 	}
 	listen.Close()
 	var list []server.Forward
-	f.request("GET", "/api/forwards", nil, 200, &list)
+	f.rpc("forwards.list", "", "", nil, 200, &list)
 	if len(list) != 1 || list[0].Protocol != "tcp" {
 		t.Fatal("deleting UDP affected TCP", list)
 	}
@@ -184,7 +183,7 @@ func TestUDPForwardCLIAndPortConflict(t *testing.T) {
 	n := f.node()
 	target := udpEcho(t)
 	address := freeForwardAddress(t)
-	output, err := runForwardCLI(t, "--server", f.http.URL, "--admin-token", f.admin, "--protocol", "udp", address, n.Name+":"+target.LocalAddr().String())
+	output, err := runForwardCLI(t, "--server", f.http.NativeURL, "--password", f.admin, "--protocol", "udp", address, n.Name+":"+target.LocalAddr().String())
 	if err != nil || !strings.Contains(output, "udp") {
 		t.Fatal(output, err)
 	}
@@ -196,11 +195,11 @@ func TestUDPForwardCLIAndPortConflict(t *testing.T) {
 	var failed map[string]string
 	body := forwardBody(n.ID, target.LocalAddr().String(), target.LocalAddr().String())
 	body["protocol"] = "udp"
-	f.request("POST", "/api/forwards", body, 409, &failed)
+	f.rpc("forwards.create", "", "", body, 409, &failed)
 	if failed["code"] != "forward_port_unavailable" {
 		t.Fatal(failed)
 	}
-	f.request("DELETE", "/api/nodes/"+n.ID, nil, 200, nil)
+	f.rpc("nodes.remove", n.ID, "", nil, 200, nil)
 	select {
 	case err := <-f.done:
 		if err == nil || !strings.Contains(err.Error(), "revoked") {
@@ -218,35 +217,20 @@ func TestUDPForwardCLIAndPortConflict(t *testing.T) {
 	l.Close()
 }
 
-type udpDataCapture struct {
-	http.ResponseWriter
-	opened chan net.Conn
-}
-
-func (w udpDataCapture) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	c, b, e := w.ResponseWriter.(http.Hijacker).Hijack()
-	if e == nil {
-		w.opened <- c
-	}
-	return c, b, e
-}
 func TestUDPDataChannelFailureDoesNotDropControl(t *testing.T) {
 	f := newFixture(t, false)
-	f.http.Close()
 	opened := make(chan net.Conn, 2)
-	f.http = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/agent/data" {
-			w = udpDataCapture{w, opened}
-		}
-		f.app.Handler().ServeHTTP(w, r)
-	}))
+	f.interceptData(func(conn net.Conn) io.Reader {
+		opened <- conn
+		return conn
+	})
 	f.startAgent()
 	node := f.node()
 	target := udpEcho(t)
 	address := freeForwardAddress(t)
 	body := forwardBody(node.ID, address, target.LocalAddr().String())
 	body["protocol"] = "udp"
-	f.request("POST", "/api/forwards", body, 201, nil)
+	f.rpc("forwards.create", "", "", body, 200, nil)
 	c := udpClient(t, address)
 	before, err := udpExchange(c, []byte("identify-before"))
 	if err != nil {
@@ -257,7 +241,7 @@ func TestUDPDataChannelFailureDoesNotDropControl(t *testing.T) {
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		var list []server.Forward
-		f.request("GET", "/api/forwards", nil, 200, &list)
+		f.rpc("forwards.list", "", "", nil, 200, &list)
 		if len(list) == 1 && list[0].Status == "target_error" {
 			break
 		}
@@ -270,7 +254,7 @@ func TestUDPDataChannelFailureDoesNotDropControl(t *testing.T) {
 		ID     string `json:"id"`
 		Online bool   `json:"online"`
 	}
-	f.request("GET", "/api/nodes", nil, 200, &nodes)
+	f.rpc("nodes.list", "", "", nil, 200, &nodes)
 	if len(nodes) != 1 || !nodes[0].Online {
 		t.Fatal("control disconnected", nodes)
 	}

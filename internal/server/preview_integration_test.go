@@ -33,8 +33,8 @@ func TestFilePreviewAgentAuthenticationRangeAndSafeTypes(t *testing.T) {
 				t.Fatal(err)
 			}
 			endpoint := "/api/nodes/" + node.ID + "/preview?path=" + url.QueryEscape(path)
-			jsonFileRequest(t, f, "GET", endpoint, "", nil, 410, nil)
-			response := fileRequest(t, f, "GET", endpoint, owner.id, nil, http.Header{"Range": []string{"bytes=4-9"}}, 206)
+			previewHTTP(t, f, "GET", endpoint, "", nil, 410).Body.Close()
+			response := previewHTTP(t, f, "GET", endpoint, owner.id, http.Header{"Range": []string{"bytes=4-9"}}, 206)
 			if response.Header.Get("Content-Type") != c.mime || response.Header.Get("Content-Disposition") != "inline" || response.Header.Get("X-Content-Type-Options") != "nosniff" || !strings.Contains(response.Header.Get("Content-Security-Policy"), "sandbox") || !strings.Contains(response.Header.Get("Content-Security-Policy"), "default-src 'none'") {
 				t.Fatal(response.Header)
 			}
@@ -43,7 +43,7 @@ func TestFilePreviewAgentAuthenticationRangeAndSafeTypes(t *testing.T) {
 			if err != nil || !bytes.Equal(data, c.data[4:10]) {
 				t.Fatal(data, err)
 			}
-			response = fileRequest(t, f, "HEAD", endpoint, owner.id, nil, nil, 200)
+			response = previewHTTP(t, f, "HEAD", endpoint, owner.id, nil, 200)
 			response.Body.Close()
 			if response.ContentLength != int64(len(c.data)) || response.Header.Get("Accept-Ranges") != "bytes" {
 				t.Fatal(response.Header)
@@ -55,7 +55,7 @@ func TestFilePreviewAgentAuthenticationRangeAndSafeTypes(t *testing.T) {
 		if err := os.WriteFile(path, []byte("<script>never inline</script>"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		jsonFileRequest(t, f, "GET", "/api/nodes/"+node.ID+"/preview?path="+url.QueryEscape(path), owner.id, nil, 415, nil)
+		previewHTTP(t, f, "GET", "/api/nodes/"+node.ID+"/preview?path="+url.QueryEscape(path), owner.id, nil, 415).Body.Close()
 	}
 	// Media streams are independent of the 10MiB text cap and retain 64-bit ranges.
 	path := filepath.Join(root, "large.mp4")
@@ -71,10 +71,36 @@ func TestFilePreviewAgentAuthenticationRangeAndSafeTypes(t *testing.T) {
 		t.Fatal(err)
 	}
 	file.Close()
-	response := fileRequest(t, f, "GET", "/api/nodes/"+node.ID+"/preview?path="+url.QueryEscape(path), owner.id, nil, http.Header{"Range": []string{"bytes=-4"}}, 206)
+	response := previewHTTP(t, f, "GET", "/api/nodes/"+node.ID+"/preview?path="+url.QueryEscape(path), owner.id, http.Header{"Range": []string{"bytes=-4"}}, 206)
 	data, err := io.ReadAll(response.Body)
 	response.Body.Close()
 	if err != nil || string(data) != "tail" {
 		t.Fatal(data, err)
 	}
+}
+
+func previewHTTP(t *testing.T, f *fixture, method, path, owner string, headers http.Header, want int) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(method, f.http.URL+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header = f.browserHeaders(t)
+	if owner != "" {
+		q := req.URL.Query()
+		q.Set("file_session", owner)
+		req.URL.RawQuery = q.Encode()
+	}
+	for k, v := range headers {
+		req.Header[k] = v
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != want {
+		resp.Body.Close()
+		t.Fatalf("%s %s: %d, want %d", method, path, resp.StatusCode, want)
+	}
+	return resp
 }

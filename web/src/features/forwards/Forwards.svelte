@@ -1,14 +1,19 @@
 <script lang="ts">
+  import { DropdownMenu } from 'bits-ui';
+  import Feedback from '@/shared/components/Feedback.svelte';
   import {
     Plus,
     RotateCw,
+    Ellipsis,
     Pencil,
-    Trash2,
+    Trash,
     TriangleAlert,
   } from '@lucide/svelte';
-  import { api } from '@/shared/api';
+  import { rpc } from '@/shared/rpc';
+  import { ApiError } from '@/shared/api';
+  import { reconcileRows, updateFields } from '@/shared/update-fields';
+  import { useWorkspace } from '@/shared/workspace.svelte';
   import type { Node } from '@/features/nodes/types';
-  import type { Transfers } from '@/features/transfers/store.svelte';
   import type { Confirmation } from '@/shared/components/ConfirmDialog.svelte';
   import ForwardDialog from './ForwardDialog.svelte';
   import { targetAddress, type Forward } from './types';
@@ -16,21 +21,22 @@
   let {
     node,
     active,
-    manager,
     onrequestconfirm,
   }: {
     node: Node;
     active: boolean;
-    manager: Transfers;
     onrequestconfirm: (request: Confirmation) => void;
   } = $props();
+  const workspace = useWorkspace();
   let mappings = $state<Forward[]>([]),
     refreshing = $state(false),
     loaded = $state(false),
     error = $state('');
   let dialog = $state<{ mapping?: Forward } | null>(null);
-  let controller: AbortController | undefined;
-  let pending = false;
+  let controller = new AbortController();
+  let reading = false;
+  let snapshotQueued = false;
+  const changed = new Set<string>();
   const nodeID = $derived(node.id);
   const statuses = {
     ready: 'forwardListening',
@@ -39,39 +45,75 @@
     node_offline: 'forwardNodeOffline',
     listen_error: 'forwardPortUnavailable',
   } as const;
-  async function refresh(source: 'background' | 'manual' = 'background') {
-    if (source === 'background' && controller) {
-      pending = true;
-      return;
-    }
-    if (source === 'manual' && refreshing) return;
-    pending = false;
-    controller?.abort();
-    const request = new AbortController();
-    controller = request;
-    refreshing = source === 'manual';
+  function mergeMapping(mapping: Forward) {
+    const current = mappings.find((item) => item.id === mapping.id);
+    if (!current) return mapping;
+    updateFields(current, mapping);
+    return current;
+  }
+  async function readMapping(id: string, signal: AbortSignal) {
     try {
-      const result = await api<Forward[]>(
-        `forwards?node_id=${encodeURIComponent(node.id)}`,
-        { signal: request.signal },
-      );
-      if (!request.signal.aborted) {
-        mappings = result;
-        error = '';
-        loaded = true;
-      }
+      const mapping = await rpc<Forward>('forwards.get', {
+        node: nodeID,
+        target: id,
+        signal,
+      });
+      if (!signal.aborted && mergeMapping(mapping) === mapping)
+        mappings.push(mapping);
     } catch (failure) {
-      if (!request.signal.aborted) {
-        error = (failure as Error).message;
-        loaded = true;
+      if (signal.aborted) return;
+      if (failure instanceof ApiError && failure.status === 404) {
+        const index = mappings.findIndex((item) => item.id === id);
+        if (index >= 0) mappings.splice(index, 1);
+      } else {
+        throw failure;
+      }
+    }
+  }
+  async function drainChanges() {
+    if (reading) return;
+    const signal = controller.signal;
+    reading = true;
+    try {
+      while (!signal.aborted && (snapshotQueued || changed.size)) {
+        try {
+          if (snapshotQueued) {
+            snapshotQueued = false;
+            changed.clear();
+            const result = await rpc<Forward[]>('forwards.list', {
+              node: nodeID,
+              signal,
+            });
+            if (!signal.aborted)
+              mappings = reconcileRows(mappings, result, (item) => item.id);
+          } else {
+            const ids = [...changed];
+            changed.clear();
+            const results = await Promise.allSettled(
+              ids.map((id) => readMapping(id, signal)),
+            );
+            const failed = results.find(
+              (result) => result.status === 'rejected',
+            );
+            if (failed?.status === 'rejected') throw failed.reason;
+          }
+          if (!signal.aborted) error = '';
+        } catch (failure) {
+          if (!signal.aborted) error = (failure as Error).message;
+        }
+        if (!signal.aborted) loaded = true;
       }
     } finally {
-      if (controller === request) {
-        controller = undefined;
+      if (controller.signal === signal) {
+        reading = false;
         refreshing = false;
-        if (pending) void refresh();
       }
     }
+  }
+  function refresh() {
+    refreshing = true;
+    snapshotQueued = true;
+    void drainChanges();
   }
   function remove(mapping: Forward) {
     onrequestconfirm({
@@ -81,21 +123,29 @@
       danger: true,
       detail: `${mapping.name} · ${mapping.protocol.toUpperCase()} · ${mapping.listen_addr} → ${targetAddress(mapping)}`,
       action: async () => {
-        await api(`forwards/${mapping.id}`, { method: 'DELETE' });
+        await rpc('forwards.remove', { target: mapping.id });
       },
     });
   }
   $effect(() => {
     if (!active) return;
-    const unsubscribe = manager.subscribe(
+    const requests = new AbortController();
+    controller = requests;
+    const unsubscribe = workspace.subscribe(
       { topic: 'forwards', node_id: nodeID },
-      () => void refresh(),
+      (event) => {
+        if (event.type === 'subscribed') snapshotQueued = true;
+        else if (event.id) changed.add(event.id);
+        else for (const mapping of mappings) changed.add(mapping.id);
+        void drainChanges();
+      },
     );
     return () => {
       unsubscribe();
-      controller?.abort();
-      controller = undefined;
-      pending = false;
+      requests.abort();
+      reading = false;
+      snapshotQueued = false;
+      changed.clear();
       refreshing = false;
     };
   });
@@ -116,13 +166,13 @@
       title={t('refresh')}
       disabled={refreshing}
       aria-busy={refreshing}
-      onclick={() => refresh('manual')}
+      onclick={refresh}
     >
       <RotateCw size={14} class={refreshing ? 'spin' : undefined} />
     </button>
   </div>
   <div class="forwards-list">
-    {#if error}<p class="file-error" role="alert">{error}</p>{/if}
+    <Feedback message={error} />
     {#each mappings as mapping (mapping.id)}
       <article class="forward-card" data-forward={mapping.id}>
         <header>
@@ -138,22 +188,31 @@
               </span>
             {/each}
           </span>
-          <button
-            class="icon-button"
-            aria-label={`${t('editForward')} ${mapping.name}`}
-            title={t('editForward')}
-            onclick={() => (dialog = { mapping })}
-          >
-            <Pencil size={13} />
-          </button>
-          <button
-            class="icon-button danger"
-            aria-label={`${t('removeForward')} ${mapping.name}`}
-            title={t('removeForward')}
-            onclick={() => remove(mapping)}
-          >
-            <Trash2 size={13} />
-          </button>
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger
+              class="icon-button"
+              aria-label={`${mapping.name} ${t('actions')}`}
+              title={t('actions')}
+            >
+              <Ellipsis size={15} aria-hidden="true" />
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Portal>
+              <DropdownMenu.Content class="menu" align="end" sideOffset={6}>
+                <DropdownMenu.Item
+                  class="menu-item"
+                  onSelect={() => (dialog = { mapping })}
+                >
+                  <Pencil size={14} aria-hidden="true" />{t('editForward')}
+                </DropdownMenu.Item>
+                <DropdownMenu.Item
+                  class="menu-item danger"
+                  onSelect={() => remove(mapping)}
+                >
+                  <Trash size={14} aria-hidden="true" />{t('removeForward')}
+                </DropdownMenu.Item>
+              </DropdownMenu.Content>
+            </DropdownMenu.Portal>
+          </DropdownMenu.Root>
         </header>
         {#if mapping.status === 'listen_error'}
           <p class="forward-warning" title={mapping.error}>

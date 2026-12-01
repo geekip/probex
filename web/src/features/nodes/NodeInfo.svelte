@@ -1,23 +1,30 @@
 <script lang="ts">
+  import type { Snippet } from 'svelte';
+  import Feedback from '@/shared/components/Feedback.svelte';
+  import { rpc } from '@/shared/rpc';
+  import { reconcileRows, updateFields } from '@/shared/update-fields';
+  import { useWorkspace } from '@/shared/workspace.svelte';
   import { Cpu, Server, History, Trash2 } from '@lucide/svelte';
-  import { api, output } from '@/shared/api';
+  import { ApiError, output } from '@/shared/api';
   import type { Node, Command } from '@/features/nodes/types';
-  import type { Transfers } from '@/features/transfers/store.svelte';
   import { t, bytes, date } from '@/shared/settings.svelte';
   import type { Confirmation } from '@/shared/components/ConfirmDialog.svelte';
   let {
     node,
     active,
-    manager,
+    paused,
     onerror,
     onrequestconfirm,
+    actions,
   }: {
     node: Node;
     active: boolean;
-    manager: Transfers;
+    paused: boolean;
     onerror: (message: string) => void;
     onrequestconfirm: (request: Confirmation) => void;
+    actions: Snippet;
   } = $props();
+  const workspace = useWorkspace();
   const nodeID = $derived(node.id);
   let records = $state<Command[]>([]);
   let result = $state<Command | null>(null);
@@ -26,60 +33,115 @@
   let loadingMore = $state(false);
   let moreFailed = $state(false);
   let sentinel = $state<HTMLDivElement>();
-  let refreshing = false;
+  let refreshing = $state(false);
   let refreshQueued = false;
+  const changedRecords = new Set<string>();
   let outputTimer: ReturnType<typeof setTimeout> | undefined;
   let resultRequest = 0;
   let controller = new AbortController();
   const pending = () =>
     result?.status === 'queued' || result?.status === 'running';
-  async function refresh() {
-    if (!active) return;
-    if (refreshing || loadingMore) {
-      refreshQueued = true;
-      return;
+  function mergeRecord(record: Command) {
+    const current = records.find((item) => item.id === record.id);
+    if (!current) return record;
+    updateFields(current, record);
+    return current;
+  }
+  function removeRecord(id: string) {
+    const index = records.findIndex((item) => item.id === id);
+    if (index >= 0) records.splice(index, 1);
+    if (selected === id) {
+      result = null;
+      selected = '';
     }
-    refreshQueued = false;
-    const signal = controller.signal;
-    refreshing = true;
-    try {
-      const known = new Set(records.map((record) => record.id));
-      const newer: Command[] = [];
-      let page: Command[];
-      do {
-        page = await api<Command[]>(
-          `nodes/${node.id}/commands?offset=${newer.length}`,
-          { signal },
-        );
-        newer.push(...page);
-      } while (
-        active &&
-        known.size &&
-        page.length === 20 &&
-        !page.some((record) => known.has(record.id))
-      );
-      if (signal.aborted) return;
-      const fresh = new Map(newer.map((record) => [record.id, record]));
-      if (!records.length) hasMore = page.length === 20;
-      if (page.length < 20) hasMore = false;
-      records = [
+  }
+  async function readHistory(signal: AbortSignal) {
+    const known = new Set(records.map((record) => record.id));
+    const newer: Command[] = [];
+    let page: Command[];
+    do {
+      page = await rpc<Command[]>('commands.history', {
+        node: nodeID,
+        params: { offset: newer.length },
+        signal,
+      });
+      newer.push(...page);
+    } while (
+      !signal.aborted &&
+      known.size &&
+      page.length === 20 &&
+      !page.some((record) => known.has(record.id))
+    );
+    if (signal.aborted) return;
+    const fresh = new Map(newer.map((record) => [record.id, record]));
+    if (!records.length) hasMore = page.length === 20;
+    if (page.length < 20) hasMore = false;
+    records = reconcileRows(
+      records,
+      [
         ...fresh.values(),
         ...(page.length < 20
           ? []
           : records.filter((record) => !fresh.has(record.id))),
-      ];
-      if (selected && !records.some((record) => record.id === selected)) {
-        selected = '';
-        result = null;
+      ],
+      (record) => record.id,
+    );
+    if (selected && !records.some((record) => record.id === selected))
+      removeRecord(selected);
+    if (selected && (!result || pending())) await readResult(selected, signal);
+  }
+  async function readChanged(id: string, signal: AbortSignal) {
+    try {
+      if (id === selected) {
+        await readResult(id, signal);
+      } else {
+        const record = await rpc<Command>('commands.summary', {
+          node: nodeID,
+          target: id,
+          signal,
+        });
+        if (signal.aborted || mergeRecord(record) !== record) return;
+        const at = records.findIndex(
+          (item) =>
+            Date.parse(item.created_at) <= Date.parse(record.created_at),
+        );
+        records.splice(at < 0 ? records.length : at, 0, record);
       }
-      if (selected && (!result || pending())) {
-        await readResult(selected, signal);
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error instanceof ApiError && error.status === 404) removeRecord(id);
+      else onerror((error as Error).message);
+    }
+  }
+  async function refresh(id?: string) {
+    if (!active) return;
+    if (id) changedRecords.add(id);
+    else refreshQueued = true;
+    await drainChanges();
+  }
+  async function drainChanges() {
+    if (!active || refreshing || loadingMore) return;
+    const signal = controller.signal;
+    refreshing = true;
+    try {
+      while (!signal.aborted && (refreshQueued || changedRecords.size)) {
+        if (refreshQueued) {
+          refreshQueued = false;
+          changedRecords.clear();
+          await readHistory(signal);
+        } else {
+          const ids = [...changedRecords];
+          changedRecords.clear();
+          for (const id of ids) {
+            if (signal.aborted) break;
+            await readChanged(id, signal);
+          }
+        }
       }
     } catch (error) {
       if (!signal.aborted) onerror((error as Error).message);
     } finally {
-      refreshing = false;
-      if (refreshQueued) void refresh();
+      if (controller.signal === signal) refreshing = false;
     }
   }
   async function loadMore() {
@@ -88,10 +150,11 @@
     loadingMore = true;
     moreFailed = false;
     try {
-      const page = await api<Command[]>(
-        `nodes/${node.id}/commands?offset=${records.length}`,
-        { signal },
-      );
+      const page = await rpc<Command[]>('commands.history', {
+        node: node.id,
+        params: { offset: records.length },
+        signal,
+      });
       if (signal.aborted) return;
       const known = new Set(records.map((record) => record.id));
       records = [...records, ...page.filter((record) => !known.has(record.id))];
@@ -101,20 +164,24 @@
       moreFailed = true;
       onerror((error as Error).message);
     } finally {
-      loadingMore = false;
-      if (refreshQueued) void refresh();
+      if (controller.signal === signal) {
+        loadingMore = false;
+        if (refreshQueued || changedRecords.size) void drainChanges();
+      }
     }
   }
   async function readResult(id: string, signal: AbortSignal) {
     const request = ++resultRequest;
-    const record = await api<Command>(`commands/${id}`, { signal });
-    if (!signal.aborted && selected === id && request === resultRequest) {
-      result = record;
-      records = records.map((item) =>
-        item.id === id
-          ? { ...item, status: record.status, exit_code: record.exit_code }
-          : item,
-      );
+    const record = await rpc<Command>('commands.get', { target: id, signal });
+    if (signal.aborted) return;
+    const current = records.find((item) => item.id === id);
+    if (current) {
+      current.status = record.status;
+      current.exit_code = record.exit_code;
+    }
+    if (selected === id && request === resultRequest) {
+      if (result?.id === id) updateFields(result, record);
+      else result = record;
     }
   }
   async function select(id: string) {
@@ -138,14 +205,7 @@
       detail: node.name,
       danger: true,
       action: async () => {
-        records = await api<Command[]>(`nodes/${node.id}/commands`, {
-          method: 'DELETE',
-        });
-        if (!records.some((record) => record.id === selected)) {
-          result = null;
-          selected = '';
-        }
-        hasMore = records.length === 20;
+        await rpc('commands.clear', { node: nodeID });
         moreFailed = false;
       },
     });
@@ -154,11 +214,15 @@
     if (!active) return;
     const requests = new AbortController();
     controller = requests;
-    const unsubscribe = manager.subscribe(
+    const unsubscribe = workspace.subscribe(
       { topic: 'commands', node_id: nodeID },
       (event) => {
         if (event.type !== 'output') {
-          void refresh();
+          if (event.id === selected) {
+            clearTimeout(outputTimer);
+            outputTimer = undefined;
+          }
+          void refresh(event.id);
         } else if (
           event.id &&
           event.id === selected &&
@@ -179,13 +243,19 @@
       clearTimeout(outputTimer);
       outputTimer = undefined;
       requests.abort();
+      refreshing = false;
+      refreshQueued = false;
+      loadingMore = false;
+      changedRecords.clear();
     };
   });
   $effect(() => {
     if (
       !active ||
+      paused ||
       !hasMore ||
       loadingMore ||
+      refreshing ||
       moreFailed ||
       !sentinel ||
       !records.length
@@ -202,34 +272,21 @@
   const hasDeviceInfo = $derived(
     !!info.collected_at && !info.collected_at.startsWith('0001-'),
   );
-  const fields = $derived([
-    [t('hostname'), info.hostname || t('unavailable')],
-    [t('os'), info.platform?.trim() || info.os],
-    [t('kernel'), info.kernel],
-    [t('arch'), info.arch],
-    [t('cpu'), `${info.cpu_model || '—'} · ${info.cpus}`],
-    [
-      t('cpuUsage'),
-      info.cpu_percent == null
-        ? t('unavailable')
-        : `${info.cpu_percent.toFixed(1)}%`,
-    ],
-    [
-      t('memory'),
-      `${bytes(info.memory_available)} / ${bytes(info.memory_total)}`,
-    ],
-    [t('disk'), `${bytes(info.disk_free)} / ${bytes(info.disk_total)}`],
-    [
-      t('uptime'),
-      `${Math.floor(info.uptime_seconds / 86400)}d ${Math.floor((info.uptime_seconds % 86400) / 3600)}h`,
-    ],
-    [t('network'), `↑ ${bytes(info.bytes_sent)}  ↓ ${bytes(info.bytes_recv)}`],
-  ]);
 </script>
+
+{#snippet field(label: Parameters<typeof t>[0], value: string)}
+  <div>
+    <dt>{t(label)}</dt>
+    <dd>{value || t('unavailable')}</dd>
+  </div>
+{/snippet}
 
 <div class="node-info-scroll">
   <section class="detail-card node-metadata">
-    <h2><Server size={17} />{t('nodeInfo')}</h2>
+    <header class="node-card-heading">
+      <h2><Server size={17} />{t('nodeInfo')}</h2>
+      {@render actions()}
+    </header>
     <dl class="device-grid">
       <div>
         <dt>{t('status')}</dt>
@@ -249,24 +306,52 @@
         <dt>{t('reported')}</dt>
         <dd>{date(node.last_seen, true)}</dd>
       </div>
-      {#each [[t('nodeID'), node.id], [t('name'), node.name], [t('joinMode'), t(node.join_mode === 'local' ? 'localMode' : node.join_mode === 'key' ? 'keyMode' : 'requestMode')], [t('createdAt'), date(node.created_at)], [t('joinedAt'), date(node.joined_at || '')], [t('expires'), date(node.key_expires_at || '')]] as [label, value]}
-        <div>
-          <dt>{label}</dt>
-          <dd>{value || t('unavailable')}</dd>
-        </div>
-      {/each}
+      {@render field('nodeID', node.id)}
+      {@render field('name', node.name)}
+      {@render field(
+        'joinMode',
+        t(
+          node.join_mode === 'local'
+            ? 'localMode'
+            : node.join_mode === 'key'
+              ? 'keyMode'
+              : 'requestMode',
+        ),
+      )}
+      {@render field('createdAt', date(node.created_at))}
+      {@render field('joinedAt', date(node.joined_at || ''))}
+      {@render field('expires', date(node.key_expires_at || ''))}
     </dl>
   </section>
   {#if hasDeviceInfo}
     <section class="detail-card device-info">
       <h2><Cpu size={17} />{t('device')}</h2>
       <dl class="device-grid">
-        {#each fields as [label, value]}
-          <div>
-            <dt>{label}</dt>
-            <dd>{value || t('unavailable')}</dd>
-          </div>
-        {/each}
+        {@render field('hostname', info.hostname)}
+        {@render field('os', info.platform?.trim() || info.os)}
+        {@render field('kernel', info.kernel)}
+        {@render field('arch', info.arch)}
+        {@render field('cpu', `${info.cpu_model || '—'} · ${info.cpus}`)}
+        {@render field(
+          'cpuUsage',
+          info.cpu_percent == null ? '' : `${info.cpu_percent.toFixed(1)}%`,
+        )}
+        {@render field(
+          'memory',
+          `${bytes(info.memory_available)} / ${bytes(info.memory_total)}`,
+        )}
+        {@render field(
+          'disk',
+          `${bytes(info.disk_free)} / ${bytes(info.disk_total)}`,
+        )}
+        {@render field(
+          'uptime',
+          `${Math.floor(info.uptime_seconds / 86400)}d ${Math.floor((info.uptime_seconds % 86400) / 3600)}h`,
+        )}
+        {@render field(
+          'network',
+          `↑ ${bytes(info.bytes_sent)}  ↓ ${bytes(info.bytes_recv)}`,
+        )}
       </dl>
       {#if info.errors && Object.keys(info.errors).length}<details
           class="collection-errors"
@@ -339,9 +424,7 @@
                     <pre class="command-output error-output">{output(
                         result.stderr,
                       )}</pre>{/if}
-                  {#if result.error}<p class="inline-error">
-                      {result.error}
-                    </p>{/if}
+                  <Feedback message={result.error} />
                   {#if result.truncated}<p class="muted small">
                       {t('truncated')} · 256 KiB
                     </p>{/if}

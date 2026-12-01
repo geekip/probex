@@ -183,6 +183,9 @@ func readNode(row *sql.Row) (nodeRow, error) {
 
 func persistNode(tx *sql.Tx, n *nodeRow, create bool) error {
 	if create {
+		if err := checkLocalNodeName(tx, "", n.Name); err != nil {
+			return err
+		}
 		result, err := tx.Exec(`INSERT INTO nodes(name,admission,key_hash,body) VALUES(?,?,?,'{}')`, n.Name, n.Admission, n.KeyHash)
 		if err != nil {
 			var constraint *sqlite.Error
@@ -381,6 +384,15 @@ func (s *Store) updateCommand(id string, update func(*protocol.Command)) error {
 	update(&c)
 	return s.saveCommand(c)
 }
+func (s *Store) commandSummary(node, id string) (protocol.Command, error) {
+	var c protocol.Command
+	var body string
+	err := s.db.QueryRow(`SELECT s.body FROM command_summaries s JOIN commands c ON c.id=s.id WHERE c.node_id=? AND c.id=?`, node, id).Scan(&body)
+	if err == nil {
+		err = json.Unmarshal([]byte(body), &c)
+	}
+	return c, err
+}
 func (s *Store) history(id string, offset int) ([]protocol.Command, error) {
 	rows, err := s.db.Query(`SELECT s.body FROM commands c JOIN command_summaries s ON s.id=c.id
 		WHERE c.node_id=? ORDER BY c.created_at DESC LIMIT 20 OFFSET ?`, id, offset)
@@ -406,4 +418,25 @@ func (s *Store) history(id string, offset int) ([]protocol.Command, error) {
 func isUniqueConstraint(err error) bool {
 	var constraint *sqlite.Error
 	return errors.As(err, &constraint) && constraint.Code() == 2067
+}
+
+func (s *Store) pruneCommands(before time.Time) ([]string, error) {
+	rows, err := s.db.Query(`DELETE FROM commands WHERE status NOT IN ('queued','running') AND julianday(created_at)<julianday(?) RETURNING node_id`, before.Format(time.RFC3339Nano))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var nodes []string
+	seen := map[string]bool{}
+	for rows.Next() {
+		var node string
+		if err := rows.Scan(&node); err != nil {
+			return nil, err
+		}
+		if !seen[node] {
+			seen[node] = true
+			nodes = append(nodes, node)
+		}
+	}
+	return nodes, rows.Err()
 }

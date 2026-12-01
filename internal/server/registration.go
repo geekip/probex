@@ -1,11 +1,10 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"errors"
-	"net/http"
 	"probex/internal/protocol"
-	"strings"
 	"time"
 )
 
@@ -46,64 +45,76 @@ func (s *Store) registerNode(name, keyHash string, info protocol.Info, enabled, 
 	return n, tx.Commit()
 }
 
-func (s *Server) registration(w http.ResponseWriter, r *http.Request) {
-	id := r.Header.Get("X-Probex-ID")
-	key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !validKey(key) || ((id != "" || r.Method == http.MethodGet) && !protocol.ValidNodeID(id)) {
-		problem(w, 401, "invalid node identity")
+func (s *Server) registerNative(ctx context.Context, conn *protocol.NativeSession, h protocol.NativeHello) {
+	if !validKey(h.Key) || !validName(h.Name) || h.Info == nil || h.NodeID != "" && !protocol.ValidNodeID(h.NodeID) {
+		nativeProblem(conn, "invalid", errors.New("invalid registration identity or name"))
 		return
 	}
+	s.mu.Lock()
 	var n nodeRow
 	var err error
-	if r.Method == http.MethodPost {
-		var body struct {
-			Name string        `json:"name"`
-			Info protocol.Info `json:"info"`
-		}
-		if !decode(w, r, &body) {
-			return
-		}
-		if !validName(body.Name) {
-			problem(w, 400, "invalid node name")
-			return
-		}
-		if id == "" {
-			n, err = s.store.registerNode(body.Name, hash(key), body.Info, s.config.AllowRegistration, s.config.AutoApprove)
-		}
-	}
-	if id != "" {
-		n, err = s.store.node(id)
-		if errors.Is(err, sql.ErrNoRows) {
-			problem(w, 403, "node not registered")
-			return
-		}
-		if err == nil && (n.JoinMode != "request" || !equal(n.KeyHash, hash(key))) {
+	if h.NodeID == "" {
+		n, err = s.store.registerNode(h.Name, hash(h.Key), *h.Info, s.config.AllowRegistration, s.config.AutoApprove)
+	} else {
+		n, err = s.store.node(h.NodeID)
+		if err == nil && (n.JoinMode != "request" || !equal(n.KeyHash, hash(h.Key))) {
 			err = errIdentity
 		}
 	}
 	if err != nil {
-		if errors.Is(err, errRegistrationClosed) {
-			problem(w, 403, err.Error())
-		} else {
-			s.nodeError(w, err)
+		s.mu.Unlock()
+		code := "internal"
+		if errors.Is(err, errRegistrationClosed) || errors.Is(err, errIdentity) || errors.Is(err, errNameExists) || errors.Is(err, sql.ErrNoRows) {
+			code = "denied"
 		}
+		nativeProblem(conn, code, err)
 		return
 	}
-	n.SetStatus(false)
-	status := http.StatusOK
+	// Subscribe under the same lock used to publish approval or deletion.
+	var decision chan string
 	if n.Admission == "review" {
-		status = http.StatusAccepted
+		decision = make(chan string, 1)
+		if s.reviews[n.ID] == nil {
+			s.reviews[n.ID] = make(map[chan string]struct{})
+		}
+		s.reviews[n.ID][decision] = struct{}{}
+		defer func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			delete(s.reviews[n.ID], decision)
+			if len(s.reviews[n.ID]) == 0 {
+				delete(s.reviews, n.ID)
+			}
+		}()
 	}
-	if n.Admission == "rejected" || n.Admission == "deleted" {
-		status = http.StatusForbidden
-	}
-	if r.Method == http.MethodPost && id == "" {
+	s.mu.Unlock()
+	if h.NodeID == "" {
 		s.publishUpdate("nodes", n.ID, "")
 	}
-	writeJSON(w, status, n.Node)
+	reply := protocol.Message{Type: "registration", ID: n.ID, Version: protocol.NativeWireVersion, Admission: n.Admission}
+	if writeControl(ctx, conn, reply) != nil || decision == nil {
+		return
+	}
+
+	// A pending node may only receive its decision. EOF also releases its waiter.
+	disconnected := make(chan struct{})
+	go func() { var b [1]byte; conn.Read(b[:]); close(disconnected) }()
+	select {
+	case <-ctx.Done():
+	case <-disconnected:
+	case reply.Admission = <-decision:
+		writeControl(ctx, conn, reply)
+	}
 }
 
-func (s *Server) reviewNode(w http.ResponseWriter, r *http.Request, id, action string) {
+func (s *Server) notifyReviewLocked(id, admission string) {
+	for decision := range s.reviews[id] {
+		decision <- admission
+	}
+	delete(s.reviews, id)
+}
+
+func (s *Server) decideReview(id, action string) (protocol.Node, error) {
 	n, err := s.store.changeNode(id, func(_ *sql.Tx, n *nodeRow) error {
 		if n.JoinMode != "request" || n.Admission != "review" {
 			return errAdmission
@@ -117,25 +128,12 @@ func (s *Server) reviewNode(w http.ResponseWriter, r *http.Request, id, action s
 		return nil
 	})
 	if err != nil {
-		s.nodeError(w, err)
-		return
+		return protocol.Node{}, err
 	}
+	s.mu.Lock()
+	s.notifyReviewLocked(id, n.Admission)
+	s.mu.Unlock()
 	n.SetStatus(false)
 	s.publishUpdate("nodes", id, "")
-	writeJSON(w, http.StatusOK, n.Node)
-}
-
-func (s *Server) nodeError(w http.ResponseWriter, err error) {
-	switch {
-	case errors.Is(err, errNameExists):
-		problem(w, 409, err.Error())
-	case errors.Is(err, errAdmission), errors.Is(err, errEnrollment):
-		problem(w, 409, err.Error())
-	case errors.Is(err, errIdentity):
-		problem(w, 403, err.Error())
-	case errors.Is(err, sql.ErrNoRows):
-		s.lookupError(w, err)
-	default:
-		s.databaseError(w, err)
-	}
+	return n.Node, nil
 }

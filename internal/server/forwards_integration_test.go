@@ -66,7 +66,7 @@ func TestForwardHTTPPersistenceConflictRenameDelete(t *testing.T) {
 	addr := freeForwardAddress(t)
 	var mapping server.Forward
 	body := forwardBody(n.ID, addr, strings.TrimPrefix(target.URL, "http://"))
-	f.request("POST", "/api/forwards", body, 201, &mapping)
+	f.rpc("forwards.create", "", "", body, 200, &mapping)
 	if mapping.Status != "ready" || mapping.ID == "" {
 		t.Fatal(mapping)
 	}
@@ -75,7 +75,7 @@ func TestForwardHTTPPersistenceConflictRenameDelete(t *testing.T) {
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		var offline []server.Forward
-		f.request("GET", "/api/forwards", nil, 200, &offline)
+		f.rpc("forwards.list", "", "", nil, 200, &offline)
 		if len(offline) == 1 && offline[0].Status == "node_offline" {
 			break
 		}
@@ -87,20 +87,20 @@ func TestForwardHTTPPersistenceConflictRenameDelete(t *testing.T) {
 	f.startAgent()
 	f.node()
 	fetchForward(t, addr, "through-agent")
-	f.request("POST", "/api/forwards", body, 409, nil)
+	f.rpc("forwards.create", "", "", body, 409, nil)
 	occupied, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer occupied.Close()
 	var failed map[string]string
-	f.request("POST", "/api/forwards", forwardBody(n.ID, occupied.Addr().String(), strings.TrimPrefix(target.URL, "http://")), 409, &failed)
+	f.rpc("forwards.create", "", "", forwardBody(n.ID, occupied.Addr().String(), strings.TrimPrefix(target.URL, "http://")), 409, &failed)
 	if failed["code"] != "forward_port_unavailable" || failed["error"] == "" {
 		t.Fatal(failed)
 	}
-	f.request("PATCH", "/api/nodes/"+n.ID, map[string]string{"name": "renamed"}, 200, nil)
+	f.rpc("nodes.rename", n.ID, "", map[string]string{"name": "renamed"}, 200, nil)
 	var list []server.Forward
-	f.request("GET", "/api/forwards?node_id="+n.ID, nil, 200, &list)
+	f.rpc("forwards.list", n.ID, "", nil, 200, &list)
 	if len(list) != 1 || list[0].NodeName != "renamed" || list[0].NodeID != n.ID {
 		t.Fatal(list)
 	}
@@ -115,12 +115,12 @@ func TestForwardHTTPPersistenceConflictRenameDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.app, err = server.New(f.store, server.Config{AdminToken: f.admin})
+	f.app, err = server.New(f.store, server.Config{Password: f.admin})
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.http = httptest.NewServer(f.app.Handler())
-	f.request("GET", "/api/forwards", nil, 200, &list)
+	f.http = startEndpoint(t, f.app, "127.0.0.1:0", nil)
+	f.rpc("forwards.list", "", "", nil, 200, &list)
 	if len(list) != 1 || list[0].ID != mapping.ID || list[0].Status != "node_offline" {
 		t.Fatal(list)
 	}
@@ -143,7 +143,7 @@ func TestForwardHTTPPersistenceConflictRenameDelete(t *testing.T) {
 	if _, err := io.ReadFull(response.Body, make([]byte, 1)); err != nil {
 		t.Fatal("forward did not become active", err)
 	}
-	f.request("DELETE", "/api/nodes/"+n.ID, nil, 200, nil)
+	f.rpc("nodes.remove", n.ID, "", nil, 200, nil)
 	select {
 	case err := <-f.done:
 		if err == nil || !strings.Contains(err.Error(), "revoked") {
@@ -160,7 +160,7 @@ func TestForwardHTTPPersistenceConflictRenameDelete(t *testing.T) {
 	} else if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
 		t.Fatal("active connection was not closed", err)
 	}
-	f.request("GET", "/api/forwards", nil, 200, &list)
+	f.rpc("forwards.list", "", "", nil, 200, &list)
 	if len(list) != 0 {
 		t.Fatal("node mappings retained", list)
 	}
@@ -197,7 +197,7 @@ func TestForwardCLIBatchMultiNodeAndPrevalidation(t *testing.T) {
 	var joined struct {
 		Key string `json:"key"`
 	}
-	f.request("POST", "/api/nodes", map[string]string{"name": "second"}, 201, &joined)
+	f.rpc("nodes.add", "", "", map[string]string{"name": "second"}, 200, &joined)
 	join, err := protocol.DecodeEnrollment(joined.Key)
 	if err != nil {
 		t.Fatal(err)
@@ -205,7 +205,7 @@ func TestForwardCLIBatchMultiNodeAndPrevalidation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- agent.Run(ctx, agent.Config{Server: f.http.URL, JoinKey: joined.Key, State: filepath.Join(t.TempDir(), "second.json")})
+		done <- agent.Run(ctx, agent.Config{Server: f.http.NativeURL, JoinKey: joined.Key, State: filepath.Join(t.TempDir(), "second.json")})
 	}()
 	defer func() {
 		cancel()
@@ -216,7 +216,7 @@ func TestForwardCLIBatchMultiNodeAndPrevalidation(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		var nodes []protocol.Node
-		f.request("GET", "/api/nodes", nil, 200, &nodes)
+		f.rpc("nodes.list", "", "", nil, 200, &nodes)
 		online := false
 		for _, n := range nodes {
 			if n.ID == join.NodeID && n.Online {
@@ -236,13 +236,13 @@ func TestForwardCLIBatchMultiNodeAndPrevalidation(t *testing.T) {
 	targetAddr := strings.TrimPrefix(target.URL, "http://")
 	_, port, _ := net.SplitHostPort(targetAddr)
 	a, b := freeForwardAddress(t), freeForwardAddress(t)
-	flags := []string{"--server", f.http.URL, "--admin-token", f.admin}
+	flags := []string{"--server", f.http.NativeURL, "--password", f.admin}
 	// A malformed last pair prevents every creation, including earlier valid pairs.
 	if _, err := runForwardCLI(t, append(flags, a, first.Name+":"+port, b, "second:invalid")...); err == nil {
 		t.Fatal("invalid batch accepted")
 	}
 	var list []server.Forward
-	f.request("GET", "/api/forwards", nil, 200, &list)
+	f.rpc("forwards.list", "", "", nil, 200, &list)
 	if len(list) != 0 {
 		t.Fatal("invalid batch partially applied")
 	}
@@ -256,7 +256,7 @@ func TestForwardCLIBatchMultiNodeAndPrevalidation(t *testing.T) {
 		go func(address string) { defer clients.Done(); fetchForward(t, address, "multi-node") }(address)
 	}
 	clients.Wait()
-	f.request("GET", "/api/forwards", nil, 200, &list)
+	f.rpc("forwards.list", "", "", nil, 200, &list)
 	if len(list) != 2 {
 		t.Fatal(list)
 	}
@@ -271,7 +271,7 @@ func TestForwardCLIBatchMultiNodeAndPrevalidation(t *testing.T) {
 		t.Fatal("partial result missing", output, err)
 	}
 	fetchForward(t, c, "multi-node")
-	f.request("GET", "/api/forwards", nil, 200, &list)
+	f.rpc("forwards.list", "", "", nil, 200, &list)
 	if len(list) != 3 {
 		t.Fatal(list)
 	}
@@ -279,7 +279,7 @@ func TestForwardCLIBatchMultiNodeAndPrevalidation(t *testing.T) {
 	if err == nil || strings.Count(output, "removed") != 3 {
 		t.Fatal(output, err)
 	}
-	f.request("GET", "/api/forwards", nil, 200, &list)
+	f.rpc("forwards.list", "", "", nil, 200, &list)
 	if len(list) != 0 {
 		t.Fatal(list)
 	}

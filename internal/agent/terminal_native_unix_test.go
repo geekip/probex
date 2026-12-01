@@ -106,25 +106,19 @@ func TestNativeTerminalChildJobs(t *testing.T) {
 	dir := t.TempDir()
 	p := probeConsole(t, dir)
 	bg, fg := filepath.Join(dir, "bg.pid"), filepath.Join(dir, "fg.pid")
-	p.write(t, "sleep 60 & echo $! > '"+bg+"'; /bin/sh -c 'echo $$ > \""+fg+"\"; exec sleep 60'\n")
+	p.write(t, "sleep 60 & echo $! > bg.pid; /bin/sh -c 'echo $$ > fg.pid; printf \"\\137JOBS\\137READY\\n\"; exec sleep 60'\n")
+	p.until(t, func(e consoleEvent) bool { return strings.Contains(e.output, "_JOBS_READY") })
 	var pids []int
 	for _, path := range []string{bg, fg} {
-		deadline := time.Now().Add(5 * time.Second)
-		for {
-			data, err := os.ReadFile(path)
-			if err == nil {
-				pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-				if err != nil {
-					t.Fatal(err)
-				}
-				pids = append(pids, pid)
-				break
-			}
-			if !os.IsNotExist(err) || time.Now().After(deadline) {
-				t.Fatal("child job not started", err)
-			}
-			time.Sleep(10 * time.Millisecond)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
 		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pids = append(pids, pid)
 	}
 	p.cancel()
 	if err := p.Stop(); err != nil {

@@ -34,14 +34,14 @@
       </AlertDialog.Description>
       <p class="upload-conflict-target">{plan.target}</p>
       <ul class="upload-conflict-list">
-        {#each plan.conflicts as { relative, kind } (relative)}
+        {#each plan.conflicts as { relative, kind, error } (relative)}
           <li>
             {relative}
             {#if kind === 'directory'}<small>
                 {t('uploadMergeDirectory')}
               </small>{/if}
             {#if kind === 'blocked'}<small>
-                {t('uploadTypeConflict')}
+                {error || t('uploadTypeConflict')}
               </small>{/if}
           </li>
         {/each}

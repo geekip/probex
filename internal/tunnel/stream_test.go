@@ -3,35 +3,26 @@ package tunnel
 import (
 	"bytes"
 	"context"
-	"github.com/coder/websocket"
+	"encoding/binary"
 	"io"
-	"net/http"
-	"net/http/httptest"
-	"strings"
+	"net"
 	"testing"
 	"time"
 )
 
-func streamPair(t *testing.T) (*Stream, *websocket.Conn) {
+func streamPair(t *testing.T) (*Stream, net.Conn) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	ready := make(chan *Stream, 1)
-	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		c, e := websocket.Accept(w, r, nil)
-		if e != nil {
-			return
-		}
-		s := New(ctx, c)
-		ready <- s
-		<-s.Done()
-	}))
-	c, _, e := websocket.Dial(ctx, strings.Replace(h.URL, "http", "ws", 1), nil)
-	if e != nil {
-		t.Fatal(e)
-	}
-	s := <-ready
-	t.Cleanup(func() { cancel(); s.Close(); c.CloseNow(); h.Close() })
-	return s, c
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	a, b := net.Pipe()
+	stream := New(ctx, a)
+	t.Cleanup(func() { cancel(); stream.Close(); b.Close() })
+	return stream, b
+}
+func writeTestFrame(c net.Conn, payload []byte) {
+	frame := make([]byte, 4+len(payload))
+	binary.BigEndian.PutUint32(frame[:4], uint32(len(payload)))
+	copy(frame[4:], payload)
+	c.Write(frame)
 }
 func TestBinaryStreamChunkingFIN(t *testing.T) {
 	s, c := streamPair(t)
@@ -44,7 +35,7 @@ func TestBinaryStreamChunkingFIN(t *testing.T) {
 		}
 		done <- err
 	}()
-	peer := New(s.ctx, c)
+	peer := New(t.Context(), c)
 	got, err := io.ReadAll(peer)
 	if err != nil || !bytes.Equal(got, payload) {
 		t.Fatalf("binary payload length=%d error=%v", len(got), err)
@@ -74,19 +65,17 @@ func TestBinaryStreamChunkingFIN(t *testing.T) {
 func TestInvalidFramesCloseStream(t *testing.T) {
 	cases := []struct {
 		name  string
-		typ   websocket.MessageType
 		frame []byte
 	}{
-		{"text", websocket.MessageText, []byte("x")},
-		{"empty", websocket.MessageBinary, nil},
-		{"unknown", websocket.MessageBinary, []byte{9}},
-		{"fin-payload", websocket.MessageBinary, []byte{FIN, 1}},
-		{"oversize", websocket.MessageBinary, make([]byte, MaxFrame+1)},
+		{"empty", nil},
+		{"unknown", []byte{9}},
+		{"fin-payload", []byte{FIN, 1}},
+		{"oversize", make([]byte, MaxFrame+1)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s, c := streamPair(t)
-			go c.Write(s.ctx, tc.typ, tc.frame)
+			go writeTestFrame(c, tc.frame)
 			if _, err := s.Read(make([]byte, 1)); err == nil {
 				t.Fatal("invalid frame accepted")
 			}
@@ -96,5 +85,22 @@ func TestInvalidFramesCloseStream(t *testing.T) {
 				t.Fatal("invalid stream left open")
 			}
 		})
+	}
+}
+
+func TestDisconnectBeforeFINIsTruncated(t *testing.T) {
+	for _, tail := range [][]byte{nil, {0, 0, 0, 5}} {
+		s, peer := streamPair(t)
+		go func() {
+			writeTestFrame(peer, []byte{Data, 'x'})
+			if len(tail) != 0 {
+				peer.Write(tail)
+			}
+			peer.Close()
+		}()
+		data, err := io.ReadAll(s)
+		if string(data) != "x" || err != io.ErrUnexpectedEOF {
+			t.Fatalf("received %q, %v", data, err)
+		}
 	}
 }

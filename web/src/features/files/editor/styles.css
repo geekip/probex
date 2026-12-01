@@ -1,6 +1,5 @@
 .file-window {
   position: fixed;
-  z-index: 55;
   background: var(--surface);
   color: var(--text);
   border: 1px solid var(--border);
@@ -89,6 +88,11 @@
 .editor-file-size {
   flex-shrink: 0;
   white-space: nowrap;
+}
+.editor-save-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 .editor-save-state.dirty {
   color: var(--error);
@@ -316,19 +320,29 @@
   color: var(--muted);
   text-align: center;
 }
-.editor-empty-state p {
+.editor-empty-state > svg {
+  flex-shrink: 0;
+}
+.editor-empty-state[data-tone='error'] > svg {
+  color: var(--error);
+}
+.editor-empty-state[data-tone='warning'] > svg {
+  color: var(--warning);
+}
+.editor-empty-state > p {
   margin: 0;
   font-size: 12px;
   line-height: 1.6;
-}
-.file-load-feedback {
-  gap: 10px;
-}
-.file-load-error-icon {
-  color: var(--error);
-}
-.file-load-feedback small {
   overflow-wrap: anywhere;
+}
+.editor-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+.editor-empty-actions:empty {
+  display: none;
 }
 .editor-host[hidden],
 .media-preview-stage[hidden],

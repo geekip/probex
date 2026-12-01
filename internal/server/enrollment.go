@@ -3,7 +3,6 @@ package server
 import (
 	"database/sql"
 	"errors"
-	"net/http"
 	"probex/internal/protocol"
 	"time"
 )
@@ -84,59 +83,45 @@ func (s *Store) activateNode(id, keyHash, tokenHash string) error {
 	return err
 }
 
-func (s *Server) issueEnrollment(w http.ResponseWriter, r *http.Request, id string) {
+type invitation struct {
+	Node      protocol.Node `json:"node"`
+	Key       string        `json:"key"`
+	ExpiresAt time.Time     `json:"expires_at"`
+}
+
+func (s *Server) inviteNode(id, name string) (invitation, error) {
 	var n nodeRow
 	var err error
 	create := id == ""
 	if create {
-		var body struct {
-			Name string `json:"name"`
+		if !validName(name) {
+			return invitation{}, operationError(400, "invalid_name", "invalid node name")
 		}
-		if !decode(w, r, &body) {
-			return
-		}
-		if !validName(body.Name) {
-			problem(w, 400, "invalid node name")
-			return
-		}
-		n = nodeRow{Node: protocol.Node{Name: body.Name, CreatedAt: time.Now().UTC()}}
+		n = nodeRow{Node: protocol.Node{Name: name, CreatedAt: time.Now().UTC()}}
 	} else {
 		n, err = s.store.node(id)
 		if err != nil {
-			s.lookupError(w, err)
-			return
+			return invitation{}, err
 		}
 	}
 	join := protocol.Enrollment{Version: 1, Port: s.config.Port, Name: n.Name, Token: protocol.RandomID(), CA: s.config.CA, ExpiresAt: time.Now().UTC().Add(s.config.EnrollmentTTL)}
 	if err = s.store.saveEnrollment(&n, hash(join.Token), join.ExpiresAt, create); err != nil {
-		s.nodeError(w, err)
-		return
+		return invitation{}, err
 	}
 	join.NodeID = n.ID
 	n, err = s.store.node(n.ID)
 	if err != nil {
-		s.databaseError(w, err)
-		return
+		return invitation{}, err
 	}
 	n.SetStatus(false)
 	key, err := join.Encode()
 	if err != nil {
-		s.databaseError(w, err)
-		return
-	}
-	status := http.StatusOK
-	if create {
-		status = http.StatusCreated
+		return invitation{}, err
 	}
 	s.scheduleEnrollmentExpiry(n.ID, join.ExpiresAt)
 	s.publishUpdate("nodes", n.ID, "")
-	writeJSON(w, status, struct {
-		Node      protocol.Node `json:"node"`
-		Key       string        `json:"key"`
-		ExpiresAt time.Time     `json:"expires_at"`
-	}{n.Node, key, join.ExpiresAt})
+	return invitation{n.Node, key, join.ExpiresAt}, nil
 }
-
 func (s *Server) scheduleEnrollmentExpiry(id string, expires time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

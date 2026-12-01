@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/coder/websocket/wsjson"
 )
 
 func TestDeleteNodeCleansConcurrentWorkspace(t *testing.T) {
@@ -30,11 +29,14 @@ func TestDeleteNodeCleansConcurrentWorkspace(t *testing.T) {
 	defer cancel()
 	dir := t.TempDir()
 	commandPID := filepath.Join(dir, "command.pid")
-	command := f.command(node.ID, "echo $$ > '"+commandPID+"'; exec sleep 60", 90)
+	sleepWithPID := func(file string) string {
+		return "echo $$ > '" + file + ".tmp' && mv '" + file + ".tmp' '" + file + "' && exec sleep 60"
+	}
+	command := f.command(node.ID, sleepWithPID(commandPID), 90)
 	var terminals []*websocket.Conn
 	pidFiles := []string{commandPID}
 	for i := 0; i < protocol.MaxTerminals; i++ {
-		conn, _, err := websocket.Dial(ctx, strings.Replace(f.http.URL, "http://", "ws://", 1)+"/api/nodes/"+node.ID+"/terminal", &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + f.admin}}})
+		conn, _, err := websocket.Dial(ctx, strings.Replace(f.http.URL, "http://", "ws://", 1)+"/ws/terminal/"+node.ID, &websocket.DialOptions{HTTPHeader: f.browserHeaders(t)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -42,7 +44,7 @@ func TestDeleteNodeCleansConcurrentWorkspace(t *testing.T) {
 		terminals = append(terminals, conn)
 		pidFile := filepath.Join(dir, fmt.Sprintf("shell-%d.pid", i))
 		pidFiles = append(pidFiles, pidFile)
-		if err := wsjson.Write(ctx, conn, protocol.Message{Type: "input", Data: []byte("echo $$ > '" + pidFile + "'; exec sleep 60\n")}); err != nil {
+		if err := writeTerminal(ctx, conn, protocol.Message{Type: "input", Data: []byte(sleepWithPID(pidFile) + "\n")}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -65,15 +67,13 @@ func TestDeleteNodeCleansConcurrentWorkspace(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
-	owner := openFileOwner(t, f)
+	browser := newFileBrowser(t, f, node.ID)
 	destination := filepath.Join(dir, "preserved.txt")
 	if err := os.WriteFile(destination, []byte("original"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	var upload files.Upload
-	jsonFileRequest(t, f, "POST", "/api/nodes/"+node.ID+"/uploads", owner.id, files.UploadRequest{Path: destination, Size: 4 << 20, Overwrite: true}, 201, &upload)
-	response := fileRequest(t, f, "PATCH", "/api/uploads/"+upload.ID, owner.id, strings.NewReader(strings.Repeat("x", 1<<20)), http.Header{"Upload-Offset": []string{"0"}}, 200)
-	response.Body.Close()
+	upload := browser.upload(t, files.Request{Op: "upload.begin", Upload: &files.UploadRequest{Path: destination, Size: 4 << 20, Overwrite: true}}, "", 200)
+	browser.upload(t, files.Request{Op: "upload.write", ID: upload.ID}, strings.Repeat("x", 1<<20), 200)
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "x")
 		w.(http.Flusher).Flush()
@@ -82,7 +82,7 @@ func TestDeleteNodeCleansConcurrentWorkspace(t *testing.T) {
 	defer target.Close()
 	address := freeForwardAddress(t)
 	var mapping server.Forward
-	f.request("POST", "/api/forwards", forwardBody(node.ID, address, strings.TrimPrefix(target.URL, "http://")), 201, &mapping)
+	f.rpc("forwards.create", "", "", forwardBody(node.ID, address, strings.TrimPrefix(target.URL, "http://")), 200, &mapping)
 	client := &http.Client{Timeout: 10 * time.Second}
 	forwarded, err := client.Get("http://" + address + "/active")
 	if err != nil {
@@ -96,8 +96,8 @@ func TestDeleteNodeCleansConcurrentWorkspace(t *testing.T) {
 	udpAddress := freeForwardAddress(t)
 	udpBody := forwardBody(node.ID, udpAddress, "127.0.0.1:9")
 	udpBody["protocol"] = "udp"
-	f.request("POST", "/api/forwards", udpBody, 201, nil)
-	f.request("DELETE", "/api/nodes/"+node.ID, nil, 200, nil)
+	f.rpc("forwards.create", "", "", udpBody, 200, nil)
+	f.rpc("nodes.remove", node.ID, "", nil, 200, nil)
 	select {
 	case err := <-f.done:
 		if err == nil || !strings.Contains(err.Error(), "revoked") {
@@ -111,7 +111,7 @@ func TestDeleteNodeCleansConcurrentWorkspace(t *testing.T) {
 	for _, conn := range terminals {
 		for {
 			var message protocol.Message
-			err := wsjson.Read(ctx, conn, &message)
+			err := readTerminal(ctx, conn, &message)
 			if err != nil || message.Type == "term_exit" {
 				break
 			}
@@ -137,15 +137,15 @@ func TestDeleteNodeCleansConcurrentWorkspace(t *testing.T) {
 			t.Fatal("workspace process remains", pid, err)
 		}
 	}
-	f.request("GET", "/api/nodes/"+node.ID, nil, 404, nil)
-	f.request("GET", "/api/commands/"+command.ID, nil, 404, nil)
+	f.rpc("nodes.get", node.ID, "", nil, 404, nil)
+	f.rpc("commands.get", "", command.ID, nil, 404, nil)
 	var mappings []server.Forward
-	f.request("GET", "/api/forwards", nil, 200, &mappings)
+	f.rpc("forwards.list", "", "", nil, 200, &mappings)
 	if len(mappings) != 0 {
 		t.Fatal("mapping configuration recreated", mappings)
 	}
 	var nodes []protocol.Node
-	f.request("GET", "/api/nodes", nil, 200, &nodes)
+	f.rpc("nodes.list", "", "", nil, 200, &nodes)
 	if len(nodes) != 0 {
 		t.Fatal("late report recreated node", nodes)
 	}

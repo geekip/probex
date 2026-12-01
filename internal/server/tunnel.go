@@ -5,14 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"net/http"
+	"net"
 	"probex/internal/protocol"
 	"probex/internal/tunnel"
-	"strings"
 	"time"
-
-	"github.com/coder/websocket"
-	"github.com/coder/websocket/wsjson"
 )
 
 type streamResult struct {
@@ -55,13 +51,13 @@ func (s *Server) openStream(ctx context.Context, nodeID string, m protocol.Messa
 		delete(p.streams, id)
 		s.mu.Unlock()
 		if p.ctx.Err() == nil {
-			if err := send(p.ctx, p.conn, protocol.Message{Type: "stream_close", ID: id}); err != nil {
-				p.conn.CloseNow()
+			if err := p.send(p.ctx, protocol.Message{Type: "stream_close", ID: id}); err != nil {
+				p.conn.Close()
 			}
 		}
 	}
 	m.Type, m.ID, m.Ticket = "stream_open", id, ticket
-	if err := send(p.ctx, p.conn, m); err != nil {
+	if err := p.send(p.ctx, m); err != nil {
 		cleanup()
 		return nil, err
 	}
@@ -100,67 +96,51 @@ func (s *Server) streamError(p *peer, m protocol.Message) error {
 	return nil
 }
 
-func (s *Server) agentData(w http.ResponseWriter, r *http.Request) {
-	nodeID := r.Header.Get("X-Probex-ID")
-	key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !protocol.ValidNodeID(nodeID) {
-		problem(w, 403, "invalid node credentials")
-		return
-	}
-	s.serveAgentData(w, r, nodeID, key)
-}
-
-func (s *Server) serveAgentData(w http.ResponseWriter, r *http.Request, nodeID, key string) {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		problem(w, 503, "server stopping")
-		return
-	}
-	s.agents.Add(1)
-	s.mu.Unlock()
-	defer s.agents.Done()
-	if nodeID != protocol.LocalNodeID {
-		n, err := s.store.node(nodeID)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			s.databaseError(w, err)
+func (s *Server) serveNativeData(ctx context.Context, conn net.Conn, h protocol.NativeHello, local bool) {
+	if local {
+		if h.NodeID != protocol.LocalNodeID {
+			nativeProblem(conn, "denied", errors.New("invalid built-in identity"))
 			return
 		}
-		if err != nil || n.Admission != "approved" || !equal(n.KeyHash, hash(key)) {
-			problem(w, 403, "invalid node credentials")
+	} else {
+		if !protocol.ValidNodeID(h.NodeID) || !validKey(h.Key) {
+			nativeProblem(conn, "denied", errors.New("invalid node credentials"))
+			return
+		}
+		node, err := s.store.node(h.NodeID)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && (node.Admission != "approved" || !equal(node.KeyHash, hash(h.Key)))) {
+			nativeProblem(conn, "denied", errors.New("invalid node credentials"))
+			return
+		}
+		if err != nil {
+			nativeProblem(conn, "internal", err)
 			return
 		}
 	}
-	conn, err := websocket.Accept(w, r, nil)
-	if err != nil {
-		return
-	}
-	defer conn.CloseNow()
-	conn.SetReadLimit(protocol.MaxMessage)
-	first, stop := context.WithTimeout(r.Context(), 10*time.Second)
-	var h tunnel.Hello
-	err = wsjson.Read(first, conn, &h)
-	stop()
-	if err != nil {
-		return
-	}
 	s.mu.Lock()
-	p := s.peers[nodeID]
+	p := s.peers[h.NodeID]
 	var d *dataStream
 	if p != nil {
-		d = p.streams[h.ID]
+		d = p.streams[h.StreamID]
 	}
-	valid := h.NodeID == nodeID && d != nil && d.ctx.Err() == nil && p.ctx.Err() == nil && h.Purpose == d.purpose && d.ticket != "" && equal(h.Ticket, d.ticket) && time.Now().Before(d.expires)
+	valid := !s.closed && d != nil && d.ctx.Err() == nil && p.ctx.Err() == nil && h.StreamPurpose == d.purpose && d.ticket != "" && equal(h.Ticket, d.ticket) && time.Now().Before(d.expires)
+	if valid {
+		d.ticket = ""
+	}
+	s.mu.Unlock()
 	if !valid {
-		s.mu.Unlock()
-		conn.Close(websocket.StatusPolicyViolation, "invalid or expired stream ticket")
+		nativeProblem(conn, "denied", errors.New("invalid or expired stream ticket"))
 		return
 	}
-	d.ticket = ""
+	reply := protocol.Message{Type: "welcome", Version: protocol.NativeWireVersion, ID: h.NodeID}
+	if err := writeControl(d.ctx, protocol.NewNativeSession(conn), reply); err != nil {
+		d.result <- streamResult{err: err}
+		return
+	}
 	stream := tunnel.New(d.ctx, conn)
 	d.result <- streamResult{stream: stream}
-	s.mu.Unlock()
 	select {
+	case <-ctx.Done():
 	case <-d.ctx.Done():
 	case <-stream.Done():
 	}

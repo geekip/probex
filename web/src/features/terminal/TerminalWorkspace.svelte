@@ -10,6 +10,7 @@
   } from '@/features/terminal/layout';
   import type { Confirmation } from '@/shared/components/ConfirmDialog.svelte';
   import { t } from '@/shared/settings.svelte';
+  import type { Notify } from '@/shared/notice';
 
   let {
     nodeID,
@@ -23,7 +24,7 @@
     name: string;
     active: boolean;
     online: boolean;
-    onerror: (message: string) => void;
+    onerror: Notify;
     onrequestconfirm: (request: Confirmation) => void;
   } = $props();
   let nextID = 1;
@@ -99,7 +100,7 @@
   }
   function split(id: string, axis: Axis) {
     if (panes.length === 8) {
-      onerror(t('terminalLimit'));
+      onerror(t('terminalLimit'), 'warning');
       return;
     }
     const next = `p${++nextID}`;

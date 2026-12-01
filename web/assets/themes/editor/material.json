@@ -1,0 +1,268 @@
+{
+  "name": "Material",
+  "palette": {
+    "light": {
+      "foreground": "#90A4AE",
+      "styles": [
+        {
+          "tag": "keyword",
+          "color": "#39ADB5"
+        },
+        {
+          "tag": ["name", "deleted", "character", "macroName"],
+          "color": "#90A4AE"
+        },
+        {
+          "tag": ["propertyName"],
+          "color": "#6182B8"
+        },
+        {
+          "tag": [
+            "processingInstruction",
+            "string",
+            "inserted",
+            "special:string"
+          ],
+          "color": "#91B859"
+        },
+        {
+          "tag": ["function:variableName", "labelName"],
+          "color": "#6182B8"
+        },
+        {
+          "tag": ["color", "constant:name", "standard:name"],
+          "color": "#39ADB5"
+        },
+        {
+          "tag": ["definition:name", "separator"],
+          "color": "#90A4AE"
+        },
+        {
+          "tag": ["className"],
+          "color": "#E2931D"
+        },
+        {
+          "tag": [
+            "number",
+            "changed",
+            "annotation",
+            "modifier",
+            "self",
+            "namespace"
+          ],
+          "color": "#F76D47"
+        },
+        {
+          "tag": ["typeName"],
+          "color": "#E2931D"
+        },
+        {
+          "tag": ["operator", "operatorKeyword"],
+          "color": "#39ADB5"
+        },
+        {
+          "tag": ["url", "escape", "regexp", "link"],
+          "color": "#91B859"
+        },
+        {
+          "tag": ["meta", "comment"],
+          "color": "#90A4AE"
+        },
+        {
+          "tag": "strong",
+          "fontWeight": "bold"
+        },
+        {
+          "tag": "emphasis",
+          "fontStyle": "italic"
+        },
+        {
+          "tag": "link",
+          "textDecoration": "underline"
+        },
+        {
+          "tag": "heading",
+          "fontWeight": "bold",
+          "color": "#39ADB5"
+        },
+        {
+          "tag": ["atom", "bool", "special:variableName"],
+          "color": "#90A4AE"
+        },
+        {
+          "tag": "invalid",
+          "color": "#E5393570"
+        },
+        {
+          "tag": "strikethrough",
+          "textDecoration": "line-through"
+        }
+      ]
+    },
+    "dark": {
+      "foreground": "#bdbdbd",
+      "styles": [
+        {
+          "tag": "keyword",
+          "color": "#cf6edf"
+        },
+        {
+          "tag": ["name", "deleted", "character", "macroName"],
+          "color": "#56c8d8"
+        },
+        {
+          "tag": ["propertyName"],
+          "color": "#facf4e"
+        },
+        {
+          "tag": ["variableName"],
+          "color": "#bdbdbd"
+        },
+        {
+          "tag": ["function:variableName"],
+          "color": "#56c8d8"
+        },
+        {
+          "tag": ["labelName"],
+          "color": "#cf6edf"
+        },
+        {
+          "tag": ["color", "constant:name", "standard:name"],
+          "color": "#facf4e"
+        },
+        {
+          "tag": ["definition:name", "separator"],
+          "color": "#fa5788"
+        },
+        {
+          "tag": ["brace"],
+          "color": "#cf6edf"
+        },
+        {
+          "tag": ["annotation"],
+          "color": "#ff5f52"
+        },
+        {
+          "tag": [
+            "number",
+            "changed",
+            "annotation",
+            "modifier",
+            "self",
+            "namespace"
+          ],
+          "color": "#ffad42"
+        },
+        {
+          "tag": ["typeName", "className"],
+          "color": "#ffad42"
+        },
+        {
+          "tag": ["operator", "operatorKeyword"],
+          "color": "#7186f0"
+        },
+        {
+          "tag": ["tagName"],
+          "color": "#99d066"
+        },
+        {
+          "tag": ["squareBracket"],
+          "color": "#ff5f52"
+        },
+        {
+          "tag": ["angleBracket"],
+          "color": "#606f7a"
+        },
+        {
+          "tag": ["attributeName"],
+          "color": "#bdbdbd"
+        },
+        {
+          "tag": ["regexp"],
+          "color": "#ff5f52"
+        },
+        {
+          "tag": ["quote"],
+          "color": "#6abf69"
+        },
+        {
+          "tag": ["string"],
+          "color": "#99d066"
+        },
+        {
+          "tag": "link",
+          "color": "#56c8d8",
+          "textDecoration": "underline",
+          "textUnderlinePosition": "under"
+        },
+        {
+          "tag": ["url", "escape", "special:string"],
+          "color": "#facf4e"
+        },
+        {
+          "tag": ["meta"],
+          "color": "#707d8b"
+        },
+        {
+          "tag": ["comment"],
+          "color": "#707d8b",
+          "fontStyle": "italic"
+        },
+        {
+          "tag": "monospace",
+          "color": "#bdbdbd"
+        },
+        {
+          "tag": "strong",
+          "fontWeight": "bold",
+          "color": "#ff5f52"
+        },
+        {
+          "tag": "emphasis",
+          "fontStyle": "italic",
+          "color": "#99d066"
+        },
+        {
+          "tag": "strikethrough",
+          "textDecoration": "line-through"
+        },
+        {
+          "tag": "heading",
+          "fontWeight": "bold",
+          "color": "#facf4e"
+        },
+        {
+          "tag": "heading1",
+          "fontWeight": "bold",
+          "color": "#facf4e"
+        },
+        {
+          "tag": ["heading2", "heading3", "heading4"],
+          "fontWeight": "bold",
+          "color": "#facf4e"
+        },
+        {
+          "tag": ["heading5", "heading6"],
+          "color": "#facf4e"
+        },
+        {
+          "tag": ["atom", "bool", "special:variableName"],
+          "color": "#56c8d8"
+        },
+        {
+          "tag": ["processingInstruction", "inserted"],
+          "color": "#ff5f52"
+        },
+        {
+          "tag": ["contentSeparator"],
+          "color": "#56c8d8"
+        },
+        {
+          "tag": "invalid",
+          "color": "#606f7a",
+          "borderBottom": "1px dotted #ff5f52"
+        }
+      ]
+    }
+  }
+}

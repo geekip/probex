@@ -1,17 +1,21 @@
 <script lang="ts">
+  import { rpc } from '@/shared/rpc';
+  import { reconcileRows, updateFields } from '@/shared/update-fields';
+  import {
+    createWorkspaceConnection,
+    provideWorkspace,
+  } from '@/shared/workspace.svelte';
   import { onMount, untrack } from 'svelte';
   import {
-    X,
     RotateCw,
     Search,
     Server,
     ArrowRight,
     LoaderCircle,
     KeyRound,
-    CircleDot,
     Plus,
-    SquarePen,
-    FolderUp,
+    Braces,
+    FolderInput,
   } from '@lucide/svelte';
   import { api, ApiError, onUnauthorized } from '@/shared/api';
   import type { Node } from '@/features/nodes/types';
@@ -23,6 +27,8 @@
     date,
   } from '@/shared/settings.svelte';
   import SettingsMenu from './SettingsMenu.svelte';
+  import SecurityDialog from './settings/SecurityDialog.svelte';
+  import { loadSettings } from './settings/preferences.svelte';
   import WorkspaceTabs from './WorkspaceTabs.svelte';
   import SearchPopover from '@/shared/components/SearchPopover.svelte';
   import ResizableColumns from './ResizableColumns.svelte';
@@ -34,7 +40,8 @@
     type OpenedFile,
   } from '@/features/files/editor/FileWindow.svelte';
   import { createTransfers } from '@/features/transfers/store.svelte';
-  import { fileJSON, type FileEntry } from '@/features/files/api';
+  import { pathWithin, type FileEntry } from '@/features/files/api';
+  import { fileMetadata } from '@/features/files/directory';
   import { fileKind } from '@/features/files/editor/file-kind';
   import Terminal from '@/features/terminal/TerminalWorkspace.svelte';
   import JoinDialog from '@/features/nodes/JoinDialog.svelte';
@@ -44,8 +51,14 @@
   import NodeMenu from '@/features/nodes/NodeMenu.svelte';
   import RenameDialog from '@/features/nodes/RenameDialog.svelte';
   import NodeIcon from '@/features/nodes/NodeIcon.svelte';
+  import Feedback from '@/shared/components/Feedback.svelte';
+  import { formFields } from '@/shared/form-fields.svelte';
+  import { provideNotice, type Tone } from '@/shared/notice';
 
-  const transfers = createTransfers((message) => notify(message));
+  const workspace = provideWorkspace(createWorkspaceConnection());
+  provideNotice(notify);
+  const transfers = createTransfers(workspace, notify);
+  const loginFields = formFields();
   const uploading = $derived(
     transfers.tasks.filter(
       (task) => task.state === 'running' || task.state === 'queued',
@@ -54,16 +67,33 @@
   let openedFiles = $state<OpenedFile[]>([]),
     fileWindowVisible = $state(false),
     fileSequence = 0;
+  let frontWindow = $state<'editor' | 'transfers'>('editor');
   let selectedFile = $state(0);
-  function selectFile(id: number) {
-    selectedFile = id;
+  function showFileWindow() {
+    frontWindow = 'editor';
     fileWindowVisible = true;
   }
+  function selectFile(id: number) {
+    selectedFile = id;
+    showFileWindow();
+  }
+  function toggleTransfers() {
+    if (transfers.visible && frontWindow === 'transfers') {
+      transfers.visible = false;
+    } else {
+      frontWindow = 'transfers';
+      transfers.visible = true;
+    }
+  }
+  $effect(() => {
+    if (transfers.visible) frontWindow = 'transfers';
+  });
   function fileWithin(file: OpenedFile, directory: string) {
-    const windows = file.node.info.os === 'windows';
-    const path = windows ? file.entry.path.toLowerCase() : file.entry.path;
-    const parent = windows ? directory.toLowerCase() : directory;
-    return path === parent || path.startsWith(parent + (windows ? '\\' : '/'));
+    return pathWithin(
+      file.entry.path,
+      directory,
+      file.node.info.os === 'windows',
+    );
   }
   function openFile(node: Node, entry: FileEntry) {
     const normalize = (path: string) =>
@@ -99,10 +129,10 @@
     file.loading = true;
     link.error = undefined;
     try {
-      const entry = await fileJSON<FileEntry>(
-        `nodes/${file.node.id}/resolve?${new URLSearchParams({ path: link.path })}`,
-        {},
-        await transfers.session(),
+      const entry = await fileMetadata<FileEntry>(
+        file.node.id,
+        { op: 'resolve', path: link.path },
+        await workspace.session(),
       );
       if (!openedFiles.some((open) => open.id === file.id)) return;
       const existing = openedFiles.find(
@@ -127,43 +157,28 @@
       file.loading = false;
     }
   }
-  function discardFiles(files: OpenedFile[], action: () => void) {
-    const dirty = files.filter((file) => file.dirty);
-    if (dirty.length)
-      requestConfirmation({
-        title: 'closeFiles',
-        description: 'confirmDiscardEdits',
-        confirmLabel: 'discardEdits',
-        detail: dirty
-          .map((file) => file.node.name + ' · ' + file.entry.path)
-          .join('\n'),
-        danger: true,
-        action,
-      });
-    else action();
-  }
   function closeFileTabs(ids: number[]) {
-    discardFiles(
-      openedFiles.filter((file) => ids.includes(file.id)),
-      () => {
-        const index = openedFiles.findIndex((file) => file.id === selectedFile);
-        openedFiles = openedFiles.filter((file) => !ids.includes(file.id));
-        if (ids.includes(selectedFile))
-          selectedFile =
-            openedFiles[Math.min(index, openedFiles.length - 1)]?.id || 0;
-      },
-    );
+    const index = openedFiles.findIndex((file) => file.id === selectedFile);
+    openedFiles = openedFiles.filter((file) => !ids.includes(file.id));
+    if (ids.includes(selectedFile))
+      selectedFile =
+        openedFiles[Math.min(index, openedFiles.length - 1)]?.id || 0;
   }
   function renamedFile(id: string, path: string, destination: string) {
-    for (const file of openedFiles)
-      if (file.node.id === id && fileWithin(file, path)) {
+    updateClipboard(id, path, destination);
+    for (const file of openedFiles) {
+      if (file.node.id !== id) continue;
+      const windows = file.node.info.os === 'windows';
+      if (fileWithin(file, path)) {
         file.entry.path = destination + file.entry.path.slice(path.length);
-        file.entry.name = file.entry.path
-          .split(file.node.info.os === 'windows' ? '\\' : '/')
-          .at(-1)!;
+        file.entry.name = file.entry.path.split(windows ? '\\' : '/').at(-1)!;
       }
+      if (file.link && pathWithin(file.link.path, path, windows))
+        file.link.path = destination + file.link.path.slice(path.length);
+    }
   }
   function removedFiles(id: string, paths: string[]) {
+    for (const path of paths) updateClipboard(id, path);
     openedFiles = openedFiles.filter((file) => {
       if (file.node.id !== id || !paths.some((path) => fileWithin(file, path)))
         return true;
@@ -173,25 +188,84 @@
       }
       return false;
     });
+    if (!openedFiles.some((file) => file.id === selectedFile))
+      selectedFile = openedFiles.at(-1)?.id ?? 0;
+  }
+  function updateClipboard(id: string, path: string, destination?: string) {
+    if (clipboard.nodeID !== id) return;
+    const windows = nodes.find((node) => node.id === id)?.info.os === 'windows';
+    clipboard.entries = clipboard.entries.flatMap((entry) => {
+      if (!pathWithin(entry.path, path, windows)) return [entry];
+      if (!destination || clipboard.cut) return [];
+      const moved = destination + entry.path.slice(path.length);
+      return [
+        {
+          ...entry,
+          path: moved,
+          name: moved.split(windows ? '\\' : '/').at(-1)!,
+        },
+      ];
+    });
   }
   $effect(() => {
     if (loggedIn) {
-      const unsubscribe = transfers.subscribe({ topic: 'nodes' }, (event) => {
+      const unsubscribe = workspace.subscribe({ topic: 'nodes' }, (event) => {
         void refresh(event.id);
       });
+      let subscribed = false;
+      const unsubscribeFiles = workspace.subscribe(
+        { topic: 'files' },
+        (event) => {
+          if (event.type === 'subscribed') {
+            if (subscribed)
+              for (const file of openedFiles) file.externalChanged = true;
+            subscribed = true;
+            return;
+          }
+          const id = event.node_id;
+          if (!id) return;
+          for (const change of event.changes ?? []) {
+            if (change.kind === 'permissions') continue;
+            if (change.kind === 'rename')
+              renamedFile(id, change.path, change.destination);
+            else if (change.kind === 'remove') removedFiles(id, [change.path]);
+            else if (change.kind !== 'content' || !event.self)
+              for (const file of openedFiles)
+                if (
+                  file.node.id === id &&
+                  (change.kind === 'invalidate' ||
+                    fileWithin(file, change.path))
+                ) {
+                  if (change.kind === 'upsert' && file.missing)
+                    file.missing = false;
+                  file.externalChanged = true;
+                }
+          }
+        },
+      );
+      const unsubscribeSettings = workspace.subscribe(
+        { topic: 'settings' },
+        () => {
+          void loadSettings().catch((error: Error) => notify(error.message));
+        },
+      );
       untrack(() => {
-        void transfers.connect().catch((error) => notify(error.message));
+        void workspace.connect().catch((error: Error) => notify(error.message));
       });
       return () => {
         unsubscribe();
-        transfers.close();
+        unsubscribeFiles();
+        unsubscribeSettings();
+        transfers.clear();
+        workspace.close();
       };
     }
   });
   type Tab = { id: string; name: string };
   let loggedIn = $state(false);
   let checking = $state(true);
-  let token = $state('');
+  let password = $state('');
+  let loginChallenge = $state('');
   let signingIn = $state(false);
   let nodes = $state<Node[]>([]);
   let tabs = $state<Tab[]>([]);
@@ -199,7 +273,7 @@
   let joining = $state(false);
   let joinNode = $state<Node | undefined>();
   let renaming = $state<Node | null>(null);
-  let notice = $state('');
+  let notice = $state<{ message: string; tone: Tone }>();
   let confirmation = $state<Confirmation | null>(null);
   let search = $state('');
   let sidebarWidth = $state(
@@ -228,10 +302,14 @@
         .includes(search.toLowerCase()),
     ),
   );
-  function notify(message: string) {
-    notice = message;
+  function dismissNotice() {
+    notice = undefined;
     clearTimeout(dismissTimer);
-    dismissTimer = setTimeout(() => (notice = ''), 5000);
+  }
+  function notify(message: string, tone: Tone = 'error') {
+    dismissNotice();
+    notice = { message, tone };
+    dismissTimer = setTimeout(dismissNotice, 5000);
   }
   function reset(keepEditor = false) {
     nodeRequests.abort();
@@ -254,7 +332,7 @@
       selectedFile = 0;
       fileWindowVisible = false;
     }
-    notice = '';
+    dismissNotice();
   }
   function addNode() {
     joinNode = undefined;
@@ -275,7 +353,7 @@
       detail: node.name,
       danger: action === 'reject',
       action: async () => {
-        await api(`nodes/${node.id}/${action}`, { method: 'POST', body: '{}' });
+        await rpc(`nodes.${action}`, { node: node.id });
         await refresh(node.id);
       },
     });
@@ -298,13 +376,41 @@
       ].join('\n'),
       danger: true,
       action: async () => {
-        await api(`nodes/${node.id}`, { method: 'DELETE' });
+        await rpc('nodes.remove', { node: node.id });
         transfers.removeNode(node.id);
         openedFiles = openedFiles.filter((file) => file.node.id !== node.id);
         closeTab(node.id);
         await refresh(node.id);
       },
     });
+  }
+  function mergeNode(current: Node, next: Node) {
+    const { info } = current;
+    const { errors, ...data } = next.info;
+    if (errors && info.errors) updateFields(info.errors, errors);
+    updateFields(info, {
+      ...data,
+      errors: errors ? (info.errors ?? errors) : undefined,
+    });
+    updateFields(current, { ...next, info });
+  }
+  function sortNodes() {
+    nodes.sort((a, b) => {
+      if (a.id === '0' || b.id === '0')
+        return Number(b.id === '0') - Number(a.id === '0');
+      if (a.name !== b.name) return a.name < b.name ? -1 : 1;
+      return a.id.length - b.id.length || a.id.localeCompare(b.id);
+    });
+  }
+  function applyNode(next: Node) {
+    const current = nodes.find((node) => node.id === next.id);
+    if (!current) {
+      nodes.push(next);
+      return true;
+    }
+    const renamed = current.name !== next.name;
+    mergeNode(current, next);
+    return renamed;
   }
   async function refresh(id?: string) {
     if (!loggedIn) return;
@@ -318,35 +424,39 @@
         if (refreshAll) {
           refreshAll = false;
           pendingNodes.clear();
-          const snapshot = await api<Node[]>('nodes', { signal });
-          if (!signal.aborted) nodes = snapshot;
+          const snapshot = await rpc<Node[]>('nodes.list', { signal });
+          if (signal.aborted) return;
+          nodes = reconcileRows(nodes, snapshot, (node) => node.id, mergeNode);
+          syncNodes();
         } else {
           const ids = [...pendingNodes];
           pendingNodes.clear();
           const changed = await Promise.allSettled(
-            ids.map((id) => api<Node>(`nodes/${id}`, { signal })),
+            ids.map((id) => rpc<Node>('nodes.get', { node: id, signal })),
           );
           if (signal.aborted) return;
-          const next = new Map(nodes.map((node) => [node.id, node]));
+          let changedOrder = false;
           changed.forEach((result, index) => {
             if (result.status === 'fulfilled') {
-              next.set(ids[index], result.value);
+              if (applyNode(result.value)) changedOrder = true;
             } else if (
               result.reason instanceof ApiError &&
               result.reason.status === 404
             ) {
-              next.delete(ids[index]);
+              const removed = nodes.findIndex((node) => node.id === ids[index]);
+              if (removed >= 0) {
+                nodes.splice(removed, 1);
+                changedOrder = true;
+              }
             } else {
               notify((result.reason as Error).message);
             }
           });
-          nodes = [...next.values()].sort((a, b) => {
-            if (a.id === '0' || b.id === '0') return a.id === '0' ? -1 : 1;
-            if (a.name !== b.name) return a.name < b.name ? -1 : 1;
-            return a.id.length - b.id.length || a.id.localeCompare(b.id);
-          });
+          if (changedOrder) {
+            sortNodes();
+            syncNodes();
+          }
         }
-        if (!signal.aborted) syncNodes();
       }
     } catch (error) {
       if (!signal.aborted) notify((error as Error).message);
@@ -380,21 +490,31 @@
       }
     }
   }
+  async function finishLogin() {
+    await workspace.connect();
+    loggedIn = true;
+    dismissNotice();
+  }
   async function login(event: SubmitEvent) {
     event.preventDefault();
-    if (signingIn) return;
+    if (
+      signingIn ||
+      !loginFields.validate(event.currentTarget as HTMLFormElement)
+    )
+      return;
     signingIn = true;
     try {
-      await api('login', { method: 'POST', body: JSON.stringify({ token }) });
-      token = '';
-      loggedIn = true;
-      notice = '';
-    } catch (error) {
-      notify(
-        error instanceof ApiError && error.status === 401
-          ? t('loginError')
-          : (error as Error).message,
+      const result = await api<{ authenticated: true } | { challenge: string }>(
+        'login',
+        { method: 'POST', body: JSON.stringify({ password }) },
       );
+      password = '';
+      if ('challenge' in result) loginChallenge = result.challenge;
+      else await finishLogin();
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401)
+        loginFields.set('password', t('loginError'));
+      else notify((error as Error).message);
     } finally {
       signingIn = false;
     }
@@ -450,7 +570,9 @@
   }
   $effect(() => {
     document.documentElement.dataset.theme = dark() ? 'dark' : 'light';
-    document.documentElement.lang = language() === 'zh' ? 'zh-CN' : 'en';
+    const locale = language();
+    document.documentElement.lang = locale === 'zh' ? 'zh-CN' : 'en';
+    workspace.setLanguage(locale);
     localStorage.setItem('probex.theme', preferences.theme);
     localStorage.setItem('probex.language', preferences.language);
   });
@@ -458,10 +580,11 @@
     onUnauthorized(() => {
       if (loggedIn) {
         reset(true);
-        notify(t('sessionExpired'));
+        notify(t('sessionExpired'), 'warning');
       }
     });
-    void api('session')
+    void workspace
+      .connect()
       .then(() => {
         loggedIn = true;
       })
@@ -493,9 +616,9 @@
       class="icon-button workspace-tool editor-trigger"
       aria-label={t('editor')}
       title={t('editor')}
-      onclick={() => (fileWindowVisible = true)}
+      onclick={showFileWindow}
     >
-      <SquarePen size={16} />{#if labeled}<span>
+      <Braces size={16} aria-hidden="true" />{#if labeled}<span>
           {t('editor')}
         </span>{/if}{#if openedFiles.some((file) => file.dirty)}<span
           class="workspace-count"
@@ -511,9 +634,9 @@
       aria-haspopup="dialog"
       aria-controls="transfer-window"
       aria-expanded={transfers.visible}
-      onclick={() => (transfers.visible = !transfers.visible)}
+      onclick={toggleTransfers}
     >
-      <FolderUp size={16} />{#if labeled}<span>
+      <FolderInput size={16} aria-hidden="true" />{#if labeled}<span>
           {t('fileTransfers')}
         </span>{/if}{#if uploading}<span class="workspace-count">
           {uploading}
@@ -522,15 +645,9 @@
   </div>
 {/snippet}
 
-{#if notice}<div class="toast" role="status">
-    <CircleDot size={16} /><span>{notice}</span><button
-      class="icon-button"
-      aria-label={t('close')}
-      onclick={() => (notice = '')}
-    >
-      <X size={14} />
-    </button>
-  </div>{/if}
+{#if notice}
+  <Feedback {...notice} placement="toast" ondismiss={dismissNotice} />
+{/if}
 
 {#if checking}<main class="checking">
     <LoaderCircle class="spin" size={16} aria-hidden="true" />
@@ -543,17 +660,30 @@
         <h1>Probex</h1>
         <SettingsMenu {loggedIn} onlogout={logout} />
       </div>
-      <form onsubmit={login} aria-busy={signingIn}>
-        <div class="token-input">
-          <KeyRound size={16} /><input
-            id="token"
-            aria-label={t('token')}
-            type="password"
-            bind:value={token}
-            placeholder="••••••••••••"
-            required
-            disabled={signingIn}
-            autocomplete="current-password"
+      <form
+        novalidate
+        onsubmit={login}
+        oninput={loginFields.clearInput}
+        aria-busy={signingIn}
+      >
+        <div class="form-field">
+          <div class="password-input">
+            <KeyRound size={16} /><input
+              id="password"
+              aria-label={t('password')}
+              type="password"
+              bind:value={password}
+              placeholder="••••••••••••"
+              required
+              {...loginFields.attrs('password', 'login-help')}
+              disabled={signingIn}
+              autocomplete="current-password"
+            />
+          </div>
+          <Feedback
+            id="password-feedback"
+            message={loginFields.message('password')}
+            placement="field"
           />
         </div>
         <button class="primary-button" disabled={signingIn}>
@@ -565,10 +695,17 @@
           {/if}
         </button>
       </form>
-      <p class="login-help">{t('loginHelp')}</p>
+      <p id="login-help" class="login-help">{t('loginHelp')}</p>
     </div>
     <span class="login-footer">PROBEX / INFRASTRUCTURE</span>
   </main>
+  {#if loginChallenge}
+    <SecurityDialog
+      action={{ kind: 'login', challenge: loginChallenge }}
+      onclose={() => (loginChallenge = '')}
+      oncomplete={finishLogin}
+    />
+  {/if}
 {:else if tabs.length === 0}
   <main class="overview">
     <div class="overview-heading">
@@ -801,21 +938,16 @@
                     <NodePanel
                       {node}
                       active={active === tab.id}
-                      loadingFiles={openedFiles.some(
-                        (file) => file.node.id === node.id && file.loading,
-                      )}
                       historyPaused={confirmation?.title === 'delete' ||
                         confirmation?.title === 'clearHistory'}
                       manager={transfers}
                       onopen={(entry) => openFile(node, entry)}
-                      onrenamed={(path, destination) =>
-                        renamedFile(node.id, path, destination)}
-                      onremoved={(paths) => removedFiles(node.id, paths)}
                       onerror={notify}
                       onrename={() => renameNode(node)}
                       onreview={reviewNode}
                       onremove={() => removeNode(node)}
                       onenrollment={() => regenerateNode(node)}
+                      onrefreshnode={() => refresh(node.id)}
                       onrequestconfirm={requestConfirmation}
                     />
                   {/snippet}
@@ -834,17 +966,16 @@
       joining = false;
       joinNode = undefined;
     }}
-    onerror={notify}
   />{/if}
 
 {#if renaming}<RenameDialog
     node={renaming}
     onclose={() => (renaming = null)}
     onrenamed={(updated) => {
-      nodes = nodes.map((node) => (node.id === updated.id ? updated : node));
-      tabs = tabs.map((tab) =>
-        tab.id === updated.id ? { ...tab, name: updated.name } : tab,
-      );
+      if (applyNode(updated)) {
+        sortNodes();
+        syncNodes();
+      }
     }}
   />{/if}
 
@@ -854,12 +985,19 @@
   />{/if}
 
 {#if loggedIn}
-  <TransferWindow manager={transfers} onrequestconfirm={requestConfirmation} />
+  <TransferWindow
+    manager={transfers}
+    front={frontWindow === 'transfers'}
+    onactivate={() => (frontWindow = 'transfers')}
+    onrequestconfirm={requestConfirmation}
+  />
 {/if}
 {#if loggedIn || openedFiles.length}<FileWindow
     bind:files={openedFiles}
     visible={loggedIn && fileWindowVisible}
+    front={frontWindow === 'editor'}
     manager={transfers}
+    onactivate={() => (frontWindow = 'editor')}
     onminimize={() => (fileWindowVisible = false)}
     selected={selectedFile}
     onselect={selectFile}
@@ -867,10 +1005,9 @@
     onrequestconfirm={requestConfirmation}
     onerror={notify}
     onremove={closeFileTabs}
-    onclose={() =>
-      discardFiles(openedFiles, () => {
-        openedFiles = [];
-        selectedFile = 0;
-        fileWindowVisible = false;
-      })}
+    onclose={() => {
+      openedFiles = [];
+      selectedFile = 0;
+      fileWindowVisible = false;
+    }}
   />{/if}

@@ -1,75 +1,45 @@
 package agent
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
-	"net/http"
 	"os"
 	"path/filepath"
-	"probex/internal/protocol"
-	"strings"
 	"time"
+
+	"probex/internal/protocol"
 )
 
-func awaitApproval(ctx context.Context, c Config, id *identity, client *http.Client) error {
-	base, err := protocol.Endpoint(c.Server, false)
-	if err != nil {
-		return err
-	}
-	base = strings.TrimSuffix(base, "/agent")
+func awaitApproval(ctx context.Context, c Config, id *identity, dial nativeDial) error {
 	info := Collect(ctx)
-	body, err := json.Marshal(struct {
-		Name string        `json:"name"`
-		Info protocol.Info `json:"info"`
-	}{c.Name, info})
+	setup, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	raw, err := dial(setup, protocol.NativeHello{Purpose: "register", NodeID: id.ID, Name: c.Name, Key: id.Key, Info: &info})
 	if err != nil {
 		return err
 	}
-	method, path := http.MethodPost, "/register"
+	conn := protocol.NewNativeSession(raw)
+	defer conn.Close()
+	readCtx := setup
 	for {
-		requestCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		req, err := http.NewRequestWithContext(requestCtx, method, base+path, bytes.NewReader(body))
-		if err != nil {
-			cancel()
+		var reply protocol.Message
+		if err := conn.ReadJSON(readCtx, &reply); err != nil {
 			return err
 		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Probex-ID", id.ID)
-		req.Header.Set("Authorization", "Bearer "+id.Key)
-		response, err := client.Do(req)
-		if err != nil {
-			cancel()
-			if ctx.Err() != nil {
-				return nil
-			}
-			return fmt.Errorf("registration request: %w", err)
+		if reply.Type == "error" {
+			return nativeFailure(reply)
 		}
-		if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusAccepted {
-			err := rejectedResponse(response)
-			response.Body.Close()
-			cancel()
-			return err
+		if reply.Type != "registration" || !protocol.ValidNodeID(reply.ID) || (id.ID != "" && id.ID != reply.ID) {
+			return &permanentError{fmt.Errorf("invalid server registration reply")}
 		}
-		var node protocol.Node
-		err = json.NewDecoder(response.Body).Decode(&node)
-		response.Body.Close()
-		cancel()
-		if err != nil {
-			return fmt.Errorf("registration response: %w", err)
-		}
-		if !protocol.ValidNodeID(node.ID) {
-			return &permanentError{fmt.Errorf("invalid server node ID")}
-		}
-		if node.Admission != "approved" && node.Admission != "review" {
-			return &permanentError{fmt.Errorf("registration %s", node.Admission)}
+		if reply.Admission != "review" && reply.Admission != "approved" {
+			return &permanentError{fmt.Errorf("registration %s; use --rejoin or a new join key to request admission again", reply.Admission)}
 		}
 		next := *id
-		next.ID = node.ID
-		next.Enrolled = node.Admission == "approved"
+		next.ID, next.Enrolled = reply.ID, reply.Admission == "approved"
 		if next != *id {
 			if err := saveIdentity(c.State, next); err != nil {
 				return &permanentError{fmt.Errorf("save registration identity %s: %w", c.State, err)}
@@ -79,18 +49,9 @@ func awaitApproval(ctx context.Context, c Config, id *identity, client *http.Cli
 		if id.Enrolled {
 			return nil
 		}
-
-		if method == http.MethodPost {
-			log.Printf("registration submitted for %s (%s); awaiting approval", c.Name, id.ID)
-		}
-		method, path, body = http.MethodGet, "/registration", nil
-		timer := time.NewTimer(3 * time.Second)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return nil
-		case <-timer.C:
-		}
+		cancel()
+		log.Printf("registration submitted for %s (%s); awaiting approval", c.Name, id.ID)
+		readCtx = ctx
 	}
 }
 

@@ -1,0 +1,241 @@
+{
+  "name": "Probex",
+  "palette": {
+    "light": {
+      "foreground": "#333333",
+      "styles": [
+        {
+          "tag": "variableName",
+          "color": "#0066ff"
+        },
+        {
+          "tag": [
+            "definition:variableName",
+            "typeName",
+            "function:variableName",
+            "definition:function:variableName"
+          ],
+          "color": "#CC00CC"
+        },
+        {
+          "tag": ["definition:variableName", "local:variableName"],
+          "color": "#333333"
+        },
+        {
+          "tag": ["typeName", "className", "namespace"],
+          "color": "#008077",
+          "fontStyle": "italic"
+        },
+        {
+          "tag": ["keyword", "modifier", "operatorKeyword"],
+          "color": "#0000BF",
+          "fontWeight": "bold"
+        },
+        {
+          "tag": "operator",
+          "color": "#0000BF",
+          "fontWeight": "normal",
+          "fontStyle": "normal"
+        },
+        {
+          "tag": ["string", "regexp"],
+          "color": "#0000ff"
+        },
+        {
+          "tag": "regexp",
+          "color": "#EB6509",
+          "fontWeight": "normal",
+          "fontStyle": "normal"
+        },
+        {
+          "tag": "comment",
+          "color": "#8A94A1"
+        },
+        {
+          "tag": ["number", "bool", "null"],
+          "color": "#ff0000"
+        },
+        {
+          "tag": ["bool", "null", "atom", "constant:variableName"],
+          "color": "#EB6509"
+        },
+        {
+          "tag": "tagName",
+          "color": "#0000BF"
+        },
+        {
+          "tag": "attributeName",
+          "color": "#008077"
+        },
+        {
+          "tag": "unit",
+          "color": "#ff0000",
+          "fontWeight": "normal",
+          "fontStyle": "normal"
+        },
+        {
+          "tag": "invalid",
+          "color": "#ff0000",
+          "fontStyle": "italic"
+        },
+        {
+          "tag": "heading",
+          "color": "#333333",
+          "fontWeight": "bold"
+        },
+        {
+          "tag": "quote",
+          "color": "#008077"
+        },
+        {
+          "tag": "link",
+          "color": "#0000ff",
+          "textDecoration": "underline"
+        },
+        {
+          "tag": "emphasis",
+          "fontStyle": "italic"
+        },
+        {
+          "tag": "strong",
+          "fontWeight": "bold"
+        },
+        {
+          "tag": "monospace",
+          "color": "#CC00CC"
+        },
+        {
+          "tag": "strikethrough",
+          "textDecoration": "line-through"
+        },
+        {
+          "tag": "inserted",
+          "color": "#008077"
+        },
+        {
+          "tag": "deleted",
+          "color": "#ff0000",
+          "textDecoration": "line-through"
+        }
+      ]
+    },
+    "dark": {
+      "foreground": "#CCCCCC",
+      "styles": [
+        {
+          "tag": "variableName",
+          "color": "#4e9a06"
+        },
+        {
+          "tag": [
+            "definition:variableName",
+            "typeName",
+            "function:variableName",
+            "definition:function:variableName"
+          ],
+          "color": "#C678DD"
+        },
+        {
+          "tag": ["definition:variableName", "local:variableName"],
+          "color": "#CCCCCC"
+        },
+        {
+          "tag": ["typeName", "className", "namespace"],
+          "color": "#00B3A7",
+          "fontStyle": "italic"
+        },
+        {
+          "tag": ["keyword", "modifier", "operatorKeyword"],
+          "color": "#12ADD5",
+          "fontWeight": "bold"
+        },
+        {
+          "tag": "operator",
+          "color": "#12ADD5",
+          "fontWeight": "normal",
+          "fontStyle": "normal"
+        },
+        {
+          "tag": ["string", "regexp"],
+          "color": "#80B3FF"
+        },
+        {
+          "tag": "regexp",
+          "color": "#FAA66D",
+          "fontWeight": "normal",
+          "fontStyle": "normal"
+        },
+        {
+          "tag": "comment",
+          "color": "#727F8E"
+        },
+        {
+          "tag": ["number", "bool", "null"],
+          "color": "#e06c75"
+        },
+        {
+          "tag": ["bool", "null", "atom", "constant:variableName"],
+          "color": "#FAA66D"
+        },
+        {
+          "tag": "tagName",
+          "color": "#12ADD5"
+        },
+        {
+          "tag": "attributeName",
+          "color": "#00B3A7"
+        },
+        {
+          "tag": "unit",
+          "color": "#e06c75",
+          "fontWeight": "normal",
+          "fontStyle": "normal"
+        },
+        {
+          "tag": "invalid",
+          "color": "#ff0000",
+          "fontStyle": "italic"
+        },
+        {
+          "tag": "heading",
+          "color": "#CCCCCC",
+          "fontWeight": "bold"
+        },
+        {
+          "tag": "quote",
+          "color": "#00B3A7"
+        },
+        {
+          "tag": "link",
+          "color": "#80B3FF",
+          "textDecoration": "underline"
+        },
+        {
+          "tag": "emphasis",
+          "fontStyle": "italic"
+        },
+        {
+          "tag": "strong",
+          "fontWeight": "bold"
+        },
+        {
+          "tag": "monospace",
+          "color": "#C678DD"
+        },
+        {
+          "tag": "strikethrough",
+          "textDecoration": "line-through"
+        },
+        {
+          "tag": "inserted",
+          "color": "#00B3A7"
+        },
+        {
+          "tag": "deleted",
+          "color": "#ff0000",
+          "textDecoration": "line-through"
+        }
+      ]
+    }
+  }
+}

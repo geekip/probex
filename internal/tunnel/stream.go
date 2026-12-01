@@ -1,14 +1,13 @@
-// Package tunnel carries bounded binary streams over independent WebSockets.
+// Package tunnel carries bounded binary streams over independent native connections.
 package tunnel
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
 	"sync"
-
-	"github.com/coder/websocket"
 )
 
 const BlockSize = 32 << 10
@@ -18,32 +17,27 @@ const (
 	FIN
 )
 
-type Hello struct {
-	NodeID  string `json:"node_id"`
-	ID      string `json:"id"`
-	Purpose string `json:"purpose"`
-	Ticket  string `json:"ticket"`
-}
-
 // Stream has one reader and serialized writers. FIN closes only the write half.
 type Stream struct {
-	ctx      context.Context
-	conn     *websocket.Conn
+	conn     net.Conn
+	stop     func() bool
 	mu       sync.Mutex
 	writeEOF bool
 	readEOF  bool
 	rest     []byte
+	writeBuf []byte
 	once     sync.Once
 	done     chan struct{}
 }
 
-func New(ctx context.Context, conn *websocket.Conn) *Stream {
-	conn.SetReadLimit(MaxFrame)
-	return &Stream{ctx: ctx, conn: conn, done: make(chan struct{})}
+func New(ctx context.Context, conn net.Conn) *Stream {
+	s := &Stream{conn: conn, done: make(chan struct{})}
+	s.stop = context.AfterFunc(ctx, func() { conn.Close() })
+	return s
 }
 func (s *Stream) Done() <-chan struct{} { return s.done }
 func (s *Stream) Close() error {
-	s.once.Do(func() { close(s.done); s.conn.CloseNow() })
+	s.once.Do(func() { s.stop(); close(s.done); s.conn.Close() })
 	return nil
 }
 func (s *Stream) Read(p []byte) (int, error) {
@@ -54,14 +48,10 @@ func (s *Stream) Read(p []byte) (int, error) {
 		if s.readEOF {
 			return 0, io.EOF
 		}
-		typ, b, err := s.conn.Read(s.ctx)
+		b, err := s.readFrame()
 		if err != nil {
 			s.Close()
 			return 0, err
-		}
-		if typ != websocket.MessageBinary || len(b) == 0 {
-			s.Close()
-			return 0, errors.New("invalid tunnel frame")
 		}
 		switch b[0] {
 		case Data:
@@ -90,10 +80,7 @@ func (s *Stream) Write(p []byte) (int, error) {
 	n := 0
 	for len(p) > 0 {
 		size := min(len(p), BlockSize)
-		frame := make([]byte, 1+size)
-		frame[0] = Data
-		copy(frame[1:], p[:size])
-		if err := s.conn.Write(s.ctx, websocket.MessageBinary, frame); err != nil {
+		if err := s.writeFrame(Data, p[:size]); err != nil {
 			s.Close()
 			return n, err
 		}
@@ -109,10 +96,46 @@ func (s *Stream) CloseWrite() error {
 		return nil
 	}
 	s.writeEOF = true
-	err := s.conn.Write(s.ctx, websocket.MessageBinary, []byte{FIN})
+	err := s.writeFrame(FIN, nil)
 	if err != nil {
 		s.Close()
 	}
+	return err
+}
+
+// The length includes the one-byte kind and excludes the length itself.
+func (s *Stream) readFrame() ([]byte, error) {
+	var header [4]byte
+	if _, err := io.ReadFull(s.conn, header[:]); err != nil {
+		// Only a FIN record is a clean end of stream. A disconnected peer
+		// may have sent complete records followed by a truncated transfer.
+		if err == io.EOF {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	size := binary.BigEndian.Uint32(header[:])
+	if size == 0 || size > MaxFrame {
+		return nil, errors.New("invalid tunnel frame length")
+	}
+	b := make([]byte, size)
+	_, err := io.ReadFull(s.conn, b)
+	if err == io.EOF {
+		err = io.ErrUnexpectedEOF
+	}
+	return b, err
+}
+
+func (s *Stream) writeFrame(kind byte, payload []byte) error {
+	size := 5 + len(payload)
+	if cap(s.writeBuf) < size {
+		s.writeBuf = make([]byte, size)
+	}
+	b := s.writeBuf[:size]
+	binary.BigEndian.PutUint32(b[:4], uint32(1+len(payload)))
+	b[4] = kind
+	copy(b[5:], payload)
+	_, err := s.conn.Write(b)
 	return err
 }
 

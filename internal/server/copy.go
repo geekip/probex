@@ -2,26 +2,19 @@ package server
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
-	"net/url"
 	"os"
-	"os/signal"
 	"path"
 	"path/filepath"
 	"probex/internal/files"
 	"probex/internal/protocol"
 	"strings"
-	"syscall"
 	"time"
 
-	"github.com/coder/websocket"
-	"github.com/coder/websocket/wsjson"
 	"github.com/mattn/go-isatty"
 )
 
@@ -63,81 +56,25 @@ func parseCopyPaths(args []string, windows bool) ([]copyPath, error) {
 	return result, nil
 }
 
-type copyHTTPError struct {
-	status  int
-	message string
-}
-
-func (e *copyHTTPError) Error() string { return fmt.Sprintf("server %d: %s", e.status, e.message) }
-
 type copyClient struct {
-	ctx                context.Context
-	client             *http.Client
-	base, token, owner string
-	node               protocol.Node
-	recursive, force   bool
-	input              *bufio.Reader
+	ctx              context.Context
+	conn             *protocol.NativeSession
+	node             protocol.Node
+	recursive, force bool
+	input            *bufio.Reader
 }
 
-func (c *copyClient) do(method, route string, body io.Reader, length int64) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(c.ctx, method, c.base+route, body)
-	if err != nil {
-		return nil, err
-	}
-	req.ContentLength = length
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	if c.owner != "" {
-		req.Header.Set("X-Probex-File-Session", c.owner)
-	}
-
-	return c.response(req)
-}
-func (c *copyClient) response(req *http.Request) (*http.Response, error) {
-	response, err := c.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	if response.StatusCode >= 300 {
-		defer response.Body.Close()
-		b, err := io.ReadAll(io.LimitReader(response.Body, 4096))
-		if err != nil {
-			return nil, err
-		}
-		return nil, &copyHTTPError{response.StatusCode, strings.TrimSpace(string(b))}
-	}
-	return response, nil
-}
-func (c *copyClient) json(method, route string, body any, result any) error {
-	var reader io.Reader
-	var length int64
-	if body != nil {
-		data, err := json.Marshal(body)
-		if err != nil {
-			return err
-		}
-		reader = bytes.NewReader(data)
-		length = int64(len(data))
-	}
-	response, err := c.do(method, route, reader, length)
-	if err != nil {
-		return err
-	}
-	defer response.Body.Close()
-	if result != nil {
-		return json.NewDecoder(response.Body).Decode(result)
-	}
-	_, err = io.Copy(io.Discard, response.Body)
+func (c *copyClient) metadata(req files.Request, result any) error {
+	_, err := c.file(req, nil, func(_ files.Reply, body io.Reader) error { return json.NewDecoder(body).Decode(result) })
 	return err
 }
-func (c *copyClient) remote(route, p string) string {
-	return "/api/nodes/" + c.node.ID + "/" + route + "?path=" + url.QueryEscape(p)
-}
+
 func (c *copyClient) stat(p string, remote bool) (files.Entry, bool, error) {
 	if remote {
 		var entry files.Entry
-		err := c.json("GET", c.remote("stat", p), nil, &entry)
-		var status *copyHTTPError
-		if errors.As(err, &status) && status.status == 404 {
+		err := c.metadata(files.Request{Op: "stat", Path: p}, &entry)
+		var failure *files.Failure
+		if errors.As(err, &failure) && failure.Code == "not_found" {
 			return files.Entry{}, false, nil
 		}
 		return entry, err == nil, err
@@ -209,15 +146,10 @@ func (c *copyClient) confirm(destination string) error {
 		return fmt.Errorf("overwrite declined: %s", destination)
 	}
 }
-func copyCommand(client *http.Client, base, token string, paths []copyPath, recursive, force bool) error {
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
-	ctx, stop := context.WithCancel(ctx)
-	defer stop()
-	client.Timeout = 0
-	c := &copyClient{ctx: ctx, client: client, base: base, token: token, recursive: recursive, force: force, input: bufio.NewReader(os.Stdin)}
+func copyNativeCommand(ctx context.Context, admin *adminClient, paths []copyPath, recursive, force bool) error {
+	c := &copyClient{ctx: ctx, recursive: recursive, force: force, input: bufio.NewReader(os.Stdin)}
 	var nodes []protocol.Node
-	if err := c.json("GET", "/api/nodes", nil, &nodes); err != nil {
+	if err := admin.call(ctx, "nodes.list", "", "", nil, &nodes); err != nil {
 		return err
 	}
 	var nodeID string
@@ -238,45 +170,14 @@ func copyCommand(client *http.Client, base, token string, paths []copyPath, recu
 	if !c.node.Online {
 		return fmt.Errorf("node %s is offline", c.node.Name)
 	}
-	u, err := url.Parse(base)
+	conn, err := dialCopy(ctx, admin, c.node.ID)
 	if err != nil {
 		return err
 	}
-	if u.Scheme == "https" {
-		u.Scheme = "wss"
-	} else {
-		u.Scheme = "ws"
-	}
-	u.Path = strings.TrimRight(u.Path, "/") + "/api/file-sessions"
-	conn, response, err := websocket.Dial(ctx, u.String(), &websocket.DialOptions{HTTPClient: client, HTTPHeader: http.Header{"Authorization": []string{"Bearer " + token}}})
-	if err != nil {
-		if response != nil && response.Body != nil {
-			response.Body.Close()
-		}
-		return err
-	}
-	defer conn.CloseNow()
-	conn.SetReadLimit(protocol.MaxMessage)
-	var hello fileEvent
-	if err := wsjson.Read(ctx, conn, &hello); err != nil {
-		return err
-	}
-	if hello.Type != "session" || hello.ID == "" {
-		return fmt.Errorf("invalid file session response")
-	}
-	c.owner = hello.ID
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		defer stop()
-		for {
-			var event fileEvent
-			if err := wsjson.Read(ctx, conn, &event); err != nil {
-				return
-			}
-		}
-	}()
-	defer func() { stop(); conn.CloseNow(); <-done }()
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	c.conn = conn
 	to := paths[len(paths)-1]
 	target, exists, err := c.stat(to.path, to.node != "")
 	if err != nil {
@@ -362,7 +263,7 @@ func (c *copyClient) tree(source files.Entry, from, to string, download bool) er
 		if download {
 			err = os.Mkdir(to, 0755)
 		} else {
-			err = c.json("POST", "/api/nodes/"+c.node.ID+"/directories", map[string]string{"path": to}, nil)
+			_, err = c.file(files.Request{Op: "mkdir", Path: to}, nil, nil)
 		}
 		if err != nil {
 			return err
@@ -379,25 +280,30 @@ func (c *copyClient) tree(source files.Entry, from, to string, download bool) er
 		}
 	}
 	if download {
-		cursor := ""
-		for {
-			var list files.Listing
-			route := c.remote("files", from) + "&hidden=true&fields=size&cursor=" + url.QueryEscape(cursor)
-			if err := c.json("GET", route, nil, &list); err != nil {
-				failures = append(failures, err)
-				break
-			}
-			for _, child := range list.Entries {
-				if c.ctx.Err() != nil {
-					return c.ctx.Err()
+		var entries []files.Entry
+		_, err := c.file(files.Request{Op: "list", Path: from}, nil, func(_ files.Reply, body io.Reader) error {
+			decoder := json.NewDecoder(body)
+			for {
+				var entry files.Entry
+				if err := decoder.Decode(&entry); err != nil {
+					if err == io.EOF {
+						return nil
+					}
+					return err
 				}
-				copyChild(child)
+				entries = append(entries, entry)
 			}
-			if list.Next == "" {
-				break
-			}
-			cursor = list.Next
+		})
+		if err != nil {
+			return err
 		}
+		for _, entry := range entries {
+			if err := c.ctx.Err(); err != nil {
+				return err
+			}
+			copyChild(entry)
+		}
+
 	} else {
 		entries, err := os.ReadDir(from)
 		if err != nil {
@@ -450,14 +356,17 @@ func (c *copyClient) upload(from, to string, overwrite bool) (err error) {
 	if err != nil {
 		return err
 	}
-	var upload files.Upload
-	if err := c.json("POST", "/api/nodes/"+c.node.ID+"/uploads", files.UploadRequest{Path: to, Size: info.Size(), Overwrite: overwrite}, &upload); err != nil {
+	reply, err := c.file(files.Request{Op: "upload.begin", Upload: &files.UploadRequest{Path: to, Size: info.Size(), Overwrite: overwrite}}, nil, nil)
+	if err != nil {
 		return err
 	}
-	endpoint := "/api/uploads/" + upload.ID
+	if reply.Upload == nil || reply.Upload.ID == "" {
+		return errors.New("missing upload ID")
+	}
+	id := reply.Upload.ID
 	defer func() {
 		if err != nil && c.ctx.Err() == nil {
-			cleanupErr := c.json("DELETE", endpoint, nil, nil)
+			_, cleanupErr := c.file(files.Request{Op: "upload.cancel", ID: id}, nil, nil)
 			err = errors.Join(err, cleanupErr)
 		}
 	}()
@@ -465,35 +374,23 @@ func (c *copyClient) upload(from, to string, overwrite bool) (err error) {
 	progress.show(false)
 	for offset := int64(0); offset < info.Size(); {
 		length := min(int64(files.UploadChunk), info.Size()-offset)
-		req, e := http.NewRequestWithContext(c.ctx, "PATCH", c.base+endpoint, io.NewSectionReader(f, offset, length))
-		if e != nil {
-			return e
+		reply, err = c.file(files.Request{Op: "upload.write", ID: id, Offset: offset, Length: length}, io.NewSectionReader(f, offset, length), nil)
+		if err != nil {
+			return err
 		}
-		req.ContentLength = length
-		req.Header.Set("Authorization", "Bearer "+c.token)
-		req.Header.Set("X-Probex-File-Session", c.owner)
-		req.Header.Set("Upload-Offset", fmt.Sprint(offset))
-		response, e := c.response(req)
-		if e != nil {
-			return e
+		if reply.Upload == nil || reply.Upload.Offset != offset+length {
+			return fmt.Errorf("device did not acknowledge offset %d", offset+length)
 		}
-		e = json.NewDecoder(response.Body).Decode(&upload)
-		response.Body.Close()
-		if e != nil {
-			return e
-		}
-		if upload.Offset != offset+length {
-			return fmt.Errorf("device acknowledged offset %d; expected %d", upload.Offset, offset+length)
-		}
-		offset = upload.Offset
+		offset = reply.Upload.Offset
 		progress.bytes = offset
 		progress.show(false)
 	}
-	if err := c.json("POST", endpoint+"/commit", nil, &upload); err != nil {
+	reply, err = c.file(files.Request{Op: "upload.commit", ID: id}, nil, nil)
+	if err != nil {
 		return err
 	}
-	if upload.State != "completed" {
-		return fmt.Errorf("device did not confirm upload completion")
+	if reply.Upload == nil || reply.Upload.State != "completed" {
+		return errors.New("device did not confirm upload completion")
 	}
 	progress.show(true)
 	fmt.Fprintf(os.Stdout, "copied %s -> %s:%s\n", from, c.node.Name, to)
@@ -512,11 +409,13 @@ func (w progressWriter) Write(b []byte) (int, error) {
 	return n, err
 }
 func (c *copyClient) download(from, to string, overwrite bool) (err error) {
-	response, err := c.do("GET", c.remote("file", from), nil, 0)
-	if err != nil {
-		return err
-	}
-	defer response.Body.Close()
+	_, err = c.file(files.Request{Op: "read", Path: from}, nil, func(reply files.Reply, body io.Reader) error {
+		return c.saveDownload(from, to, overwrite, reply.Length, body)
+	})
+	return err
+}
+
+func (c *copyClient) saveDownload(from, to string, overwrite bool, length int64, body io.Reader) (err error) {
 	f, err := os.CreateTemp(filepath.Dir(to), ".probex-cp-*")
 	if err != nil {
 		return err
@@ -530,9 +429,9 @@ func (c *copyClient) download(from, to string, overwrite bool) (err error) {
 			err = errors.Join(err, os.Remove(temporary))
 		}
 	}()
-	progress := copyProgress{name: from, total: response.ContentLength, start: time.Now()}
+	progress := copyProgress{name: from, total: length, start: time.Now()}
 	progress.show(false)
-	if _, err := io.CopyBuffer(progressWriter{f, &progress}, response.Body, make([]byte, 64<<10)); err != nil {
+	if _, err := io.CopyN(progressWriter{f, &progress}, body, length); err != nil {
 		return err
 	}
 	if err := c.ctx.Err(); err != nil {

@@ -4,14 +4,11 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"net/url"
 	"strconv"
-	"strings"
 	"time"
 )
 
-const Version = "0.2.1"
-const WireVersion = 5
+const Version = "0.3.0"
 const MaxMessage = 64 << 10
 const MaxOutput = 256 << 10
 const ChunkSize = 8 << 10
@@ -37,7 +34,12 @@ type Info struct {
 	CollectedAt     time.Time         `json:"collected_at"`
 }
 
+const MaxCommandTimeout = 86400
+
 type Message struct {
+	ReportInterval int    `json:"report_interval,omitempty"`
+	Code           string `json:"code,omitempty"`
+	Admission      string `json:"admission,omitempty"`
 	CWD            string `json:"cwd,omitempty"`
 	Purpose        string `json:"purpose,omitempty"`
 	Ticket         string `json:"ticket,omitempty"`
@@ -118,42 +120,9 @@ func RandomID() string {
 	return hex.EncodeToString(b)
 }
 
-func Endpoint(raw string, websocket bool) (string, error) {
-	if !strings.Contains(raw, "://") {
-		return "", fmt.Errorf("server URL must include a protocol prefix")
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return "", err
-	}
-	if u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return "", fmt.Errorf("invalid server URL")
-	}
-	switch u.Scheme {
-	case "https", "wss":
-		if websocket {
-			u.Scheme = "wss"
-		} else {
-			u.Scheme = "https"
-		}
-	case "http", "ws":
-		if websocket {
-			u.Scheme = "ws"
-		} else {
-			u.Scheme = "http"
-		}
-	default:
-		return "", fmt.Errorf("unsupported URL scheme")
-	}
-	if websocket {
-		if u.Path == "" || u.Path == "/" {
-			u.Path = "/agent"
-		}
-	} else {
-		u.Path = strings.TrimRight(u.Path, "/")
-	}
-	return u.String(), nil
-}
+type ExitError struct{ Code int }
+
+func (e *ExitError) Error() string { return fmt.Sprintf("remote command exited with code %d", e.Code) }
 
 func Terminal(status string) bool {
 	return status == "succeeded" || status == "failed" || status == "timed_out" || status == "unknown"

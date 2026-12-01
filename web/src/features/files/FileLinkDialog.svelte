@@ -1,9 +1,11 @@
 <script lang="ts">
   import PendingLabel from '@/shared/components/PendingLabel.svelte';
-  import { LoaderCircle } from '@lucide/svelte';
+  import Feedback from '@/shared/components/Feedback.svelte';
+  import { formFields } from '@/shared/form-fields.svelte';
+  import { useNotice } from '@/shared/notice';
   import { onMount } from 'svelte';
   import { Dialog, Switch } from 'bits-ui';
-  import type { FileLink } from './api';
+  import { FileError, validFileName, type FileLink } from './api';
   import { t } from '@/shared/settings.svelte';
   let {
     source,
@@ -25,6 +27,8 @@
     ) => Promise<void>;
     onclose: () => void;
   } = $props();
+  const fields = formFields();
+  const notify = useNotice();
   let open = $state(true),
     link = $state<FileLink | null>(null),
     name = $state(''),
@@ -61,14 +65,22 @@
 
   async function save(event: SubmitEvent) {
     event.preventDefault();
-    if (disabled) return;
+    if (disabled || !fields.validate(event.currentTarget as HTMLFormElement))
+      return;
+    if (!validFileName(name, windows)) {
+      fields.set('link-name', t('invalidFileName'));
+      return;
+    }
     busy = true;
     error = '';
     try {
       await onsave(name, target, hard, link);
+      notify(t(source ? 'changesSaved' : 'fileCreated'), 'success');
       onclose();
     } catch (failure) {
-      error = (failure as Error).message;
+      if (failure instanceof FileError && failure.code === 'exists')
+        fields.set('link-name', t('fileNameExists'));
+      else error = (failure as Error).message;
     } finally {
       busy = false;
     }
@@ -85,7 +97,7 @@
     <Dialog.Overlay class="dialog-overlay" />
     <Dialog.Content
       class="join-dialog rename-dialog"
-      aria-busy={busy}
+      aria-busy={busy || loading}
       onInteractOutside={(event) => {
         if (busy) event.preventDefault();
       }}
@@ -103,54 +115,72 @@
           </Dialog.Description>
         </div>
       </div>
-      <form class="join-content" onsubmit={save}>
-        <div class="link-dialog-fields">
-          <label for="link-name">{t('linkName')}</label>
-          <input
-            id="link-name"
-            bind:value={name}
-            required
-            {disabled}
-            autocomplete="off"
-          />
-          <label for="link-target">{t('linkTarget')}</label>
-          <input
-            id="link-target"
-            bind:value={target}
-            required={!(link?.hard && hard)}
-            {disabled}
-            autocomplete="off"
-          />
+      <form
+        class="join-content"
+        novalidate
+        onsubmit={save}
+        oninput={fields.clearInput}
+      >
+        <div>
+          <div class="form-field">
+            <label for="link-name">{t('linkName')}</label>
+            <input
+              id="link-name"
+              bind:value={name}
+              required
+              {disabled}
+              autocomplete="off"
+              {...fields.attrs('link-name')}
+            />
+            <Feedback
+              id="link-name-feedback"
+              message={fields.message('link-name')}
+              placement="field"
+            />
+          </div>
+          <div class="form-field">
+            <label for="link-target">{t('linkTarget')}</label>
+            <input
+              id="link-target"
+              bind:value={target}
+              required={!(link?.hard && hard)}
+              {disabled}
+              autocomplete="off"
+              {...fields.attrs('link-target', 'link-target-hint')}
+            />
+            <Feedback
+              id="link-target-feedback"
+              message={fields.message('link-target')}
+              placement="field"
+            />
+            <Feedback
+              id="link-target-hint"
+              tone="info"
+              placement="field"
+              message={t(
+                hard
+                  ? link?.hard
+                    ? 'editHardLinkHint'
+                    : 'hardLinkHint'
+                  : windows
+                    ? 'windowsLinkHint'
+                    : 'symbolicLinkHint',
+              )}
+            />
+          </div>
           <div class="link-switch-row">
             <label for="link-hard">{t('hardLink')}</label>
             <Switch.Root
               id="link-hard"
-              class="link-switch"
+              class="ui-switch"
               bind:checked={hard}
               {disabled}
             >
-              <Switch.Thumb class="link-switch-thumb" />
+              <Switch.Thumb class="ui-switch-thumb" />
             </Switch.Root>
           </div>
-          <p class="dialog-description">
-            {t(
-              hard
-                ? link?.hard
-                  ? 'editHardLinkHint'
-                  : 'hardLinkHint'
-                : windows
-                  ? 'windowsLinkHint'
-                  : 'symbolicLinkHint',
-            )}
-          </p>
-          {#if loading}
-            <div class="link-loading-layer" role="status">
-              <LoaderCircle class="spin" size={18} aria-hidden="true" />
-              {t('loading')}
-            </div>
-          {/if}
         </div>
-        {#if error}<p class="form-error" role="alert">{error}</p>{/if}
+        <Feedback message={error} />
         <div class="dialog-actions">
           <button
             type="button"
@@ -170,45 +200,13 @@
 </Dialog.Root>
 
 <style>
-  .link-dialog-fields {
-    position: relative;
-  }
-  .link-loading-layer {
-    position: absolute;
-    inset: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-    background: var(--surface);
-    color: var(--muted);
-  }
   .link-switch-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    margin-top: 12px;
   }
-  :global(.link-switch) {
-    width: 30px;
-    height: 18px;
-    padding: 2px;
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    background: var(--surface-hover);
-  }
-  :global(.link-switch[data-state='checked']) {
-    background: var(--accent);
-  }
-  :global(.link-switch-thumb) {
-    display: block;
-    width: 12px;
-    height: 12px;
-    border-radius: 50%;
-    background: var(--muted);
-    transition: transform 0.15s;
-  }
-  :global(.link-switch[data-state='checked'] .link-switch-thumb) {
-    transform: translateX(12px);
-    background: var(--on-accent);
+  .link-switch-row label {
+    margin: 0;
   }
 </style>

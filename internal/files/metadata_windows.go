@@ -22,12 +22,8 @@ func roots() ([]Entry, bool, error) {
 	}
 	return list, true, nil
 }
-func hidden(d fs.DirEntry) (bool, error) {
-	info, err := d.Info()
-	if err != nil {
-		return false, err
-	}
-	return info.Sys().(*syscall.Win32FileAttributeData).FileAttributes&windows.FILE_ATTRIBUTE_HIDDEN != 0, nil
+func hidden(info fs.FileInfo) bool {
+	return info.Sys().(*syscall.Win32FileAttributeData).FileAttributes&windows.FILE_ATTRIBUTE_HIDDEN != 0
 }
 func metadata(e *Entry, info fs.FileInfo, has func(string) bool) {}
 

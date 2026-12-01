@@ -7,12 +7,14 @@
     node: Node;
     entry: FileEntry;
     kind: FileKind;
+    forceText?: boolean;
     loading: boolean;
     link?: { path: string; pending: boolean; error?: string };
     dirty: boolean;
     saving: boolean;
     missing?: boolean;
     nodeMissing?: boolean;
+    externalChanged?: boolean;
   };
 </script>
 
@@ -24,20 +26,30 @@
   import { dragWindow } from '@/shared/window-drag';
   import {
     X,
-    SquarePen,
+    Braces,
     FileText,
-    EyeOff,
     Download,
     LoaderCircle,
+    Lock,
+    TriangleAlert,
+    Check,
   } from '@lucide/svelte';
   import type { Transfers } from '@/features/transfers/store.svelte';
+  import {
+    browserSettings,
+    saveSettings,
+  } from '@/app/settings/preferences.svelte';
   import type { Confirmation } from '@/shared/components/ConfirmDialog.svelte';
   import MediaPreview from '@/features/files/editor/MediaPreview.svelte';
   import type FileEditor from '@/features/files/editor/FileEditor.svelte';
   const editors = new SvelteMap<number, FileEditor>();
   const previews = new SvelteMap<number, MediaPreview>();
   import EditorMenu from './EditorMenu.svelte';
+  import SaveAsDialog from './SaveAsDialog.svelte';
+  import { isMac, shortcutsFor, type Actions } from '@/app/settings/shortcuts';
+  import EditorEmptyState from './EditorEmptyState.svelte';
   import FileLoadFeedback from './FileLoadFeedback.svelte';
+  import FileOpenFallback from './FileOpenFallback.svelte';
   import TabContextMenu from '@/shared/components/TabContextMenu.svelte';
   import TabOverflowMenu from '@/shared/components/TabOverflowMenu.svelte';
   import WindowHeading from '@/shared/components/WindowHeading.svelte';
@@ -46,8 +58,10 @@
   let {
     files = $bindable(),
     visible,
+    front,
     selected,
     manager,
+    onactivate,
     onselect,
     onresolve,
     onminimize,
@@ -58,8 +72,10 @@
   }: {
     files: OpenedFile[];
     visible: boolean;
+    front: boolean;
     selected: number;
     manager: Transfers;
+    onactivate: () => void;
     onselect: (id: number) => void;
     onresolve: (file: OpenedFile) => void;
     onminimize: () => void;
@@ -70,10 +86,16 @@
   } = $props();
   let pinned = $state(false),
     maximized = $state(false),
-    showLineNumbers = $state(true),
-    wrapLines = $state(true),
-    fontSize = $state(12),
     content = $state<HTMLDivElement | null>(null);
+  const style = $derived(browserSettings.editor);
+  function changeStyle<
+    Key extends 'lineNumbers' | 'wordWrap' | 'fontSize' | 'palette',
+  >(key: Key, value: (typeof style)[Key]) {
+    void saveSettings({ browser: { editor: { [key]: value } } }).catch(
+      (failure: Error) => onerror(failure.message),
+    );
+  }
+  let saveAs = $state<{ file: OpenedFile; editor: FileEditor }>();
   let rectangle = $state({
     x: Math.max(8, (innerWidth - 920) / 2),
     y: Math.max(8, (innerHeight - 640) / 2),
@@ -85,6 +107,17 @@
   );
   const editor = $derived(current ? editors.get(current.id) : undefined);
   const status = $derived(editor?.status());
+  const saveState = $derived(
+    current?.loading
+      ? 'loading'
+      : current?.kind !== 'text' || status?.readonly
+        ? 'readOnly'
+        : current?.saving
+          ? 'savingFile'
+          : current?.dirty
+            ? 'unsavedChanges'
+            : 'savedFile',
+  );
   const ids = $derived(files.map((file) => file.id));
   let editorModule =
     $state.raw<Promise<typeof import('./FileEditor.svelte')>>();
@@ -125,11 +158,16 @@
       loadEditorModule();
     } else previews.get(id)?.reload();
   }
-  function download() {
-    if (current)
+  function download(file = current) {
+    if (file)
       void manager
-        .download(current.node, [current.entry])
+        .download(file.node, [file.entry])
         .catch((failure) => onerror(failure.message));
+  }
+  function openAsText(file: OpenedFile) {
+    file.forceText = true;
+    file.loading = true;
+    file.kind = 'text';
   }
   const shown = $derived(visible);
   function move(dx: number, dy: number) {
@@ -142,28 +180,87 @@
       visible &&
       !pinned &&
       !content?.contains(target) &&
-      !target.closest('[data-file-window-menu],[role="alertdialog"]')
+      !saveAs &&
+      !target.closest(
+        '[data-file-window-menu],[role="alertdialog"],[data-placement="toast"]',
+      )
     )
       onminimize();
   }
-  function handleKeydown(event: KeyboardEvent) {
-    if (event.defaultPrevented) return;
-    if ((event.metaKey || event.ctrlKey) && !event.altKey) {
-      if (event.key.toLowerCase() === 's' && editor) {
-        event.preventDefault();
-        if (status?.canSave) void editor.save();
-        return;
-      }
-      if (event.key.toLowerCase() === 'f' && editor) {
-        event.preventDefault();
-        editor.search();
-        return;
-      }
+  function openSaveAs() {
+    if (!editor || !current || !status?.canSaveAs) return;
+    editor.prepareSaveAs();
+    saveAs = { file: current, editor };
+  }
+  function confirmClose(targets: OpenedFile[], close: () => void) {
+    const dirty = targets.filter((file) => file.dirty);
+    if (!dirty.length) {
+      close();
+      return;
     }
-    if (event.key !== 'Escape') return;
-    event.preventDefault();
-    if (current && editors.get(current.id)?.closeSearch()) return;
-    onminimize();
+    onrequestconfirm({
+      title: 'saveChangesBeforeClosing',
+      description: 'confirmCloseFiles',
+      confirmLabel: 'save',
+      detail: () =>
+        dirty
+          .filter((file) => file.dirty)
+          .map((file) => file.node.name + ' · ' + file.entry.path)
+          .join('\n'),
+      secondary: { label: 'dontSave', action: close },
+      async action() {
+        for (const file of dirty) {
+          if (!file.dirty) continue;
+          await editors.get(file.id)?.save();
+          if (file.dirty)
+            throw new Error(
+              t('fileSaveFailed').replace('{name}', () => file.entry.name),
+            );
+        }
+        close();
+      },
+    });
+  }
+  function closeTabs(ids: number[]) {
+    confirmClose(
+      files.filter((file) => ids.includes(file.id)),
+      () => onremove(ids),
+    );
+  }
+  function closeWindow() {
+    confirmClose(files, onclose);
+  }
+  const editorActions = $derived.by(() => {
+    const actions: Actions = {};
+    if (!current) return actions;
+    if (status?.canSave) actions.save = () => void editor?.save();
+    if (status?.canSaveAs) actions.saveAs = openSaveAs;
+    if (status?.loaded) actions.searchEditor = () => editor?.search();
+    if (canReload(current)) actions.reloadEditor = () => reload(current.id);
+    if (current.node.online && !current.link?.pending)
+      actions.downloadEditor = download;
+    return actions;
+  });
+  const handleShortcuts = shortcutsFor(
+    'editor',
+    () => browserSettings.shortcuts,
+    () => editorActions,
+  );
+  function handleKeydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || saveAs || event.isComposing) return;
+    if (handleShortcuts(event)) return;
+    // CodeMirror's built-in search follows the configured Probex binding.
+    if (
+      event.key.toLowerCase() === 'f' &&
+      (isMac() ? event.metaKey : event.ctrlKey) &&
+      !event.shiftKey &&
+      !event.altKey &&
+      Object.hasOwn(browserSettings.shortcuts, 'searchEditor')
+    ) {
+      event.stopPropagation();
+      return;
+    }
+    if (event.key === 'Escape' && editor?.closeSearch()) event.preventDefault();
   }
   $effect(() => {
     if (shown) void tick().then(() => content?.focus({ preventScroll: true }));
@@ -201,8 +298,11 @@
   tabindex="-1"
   hidden={!shown}
   class="file-window"
+  class:front
   class:maximized
-  onkeydown={handleKeydown}
+  onpointerdowncapture={onactivate}
+  onfocusin={onactivate}
+  onkeydowncapture={handleKeydown}
   style:left={maximized ? '8px' : rectangle.x + 'px'}
   style:top={maximized ? '8px' : rectangle.y + 'px'}
   style:width={maximized ? 'calc(100vw - 16px)' : rectangle.width + 'px'}
@@ -212,25 +312,30 @@
   <WindowHeading
     titleId="file-window-title"
     title={t('editor')}
-    icon={SquarePen}
+    icon={Braces}
     bind:pinned
     bind:maximized
     {onminimize}
-    {onclose}
+    onclose={closeWindow}
   >
     <EditorMenu
       {editor}
-      online={!!current?.node.online && !current?.link?.pending}
-      canReload={current ? !!canReload(current) : false}
+      actions={editorActions}
+      palette={style.palette}
+      onpalette={(value) => changeStyle('palette', value)}
       bind:pinned
       bind:maximized
-      bind:wrapLines
-      bind:showLineNumbers
-      bind:fontSize
-      onreload={() => current && reload(current.id)}
-      ondownload={download}
+      bind:wrapLines={
+        () => style.wordWrap, (value) => changeStyle('wordWrap', value)
+      }
+      bind:showLineNumbers={
+        () => style.lineNumbers, (value) => changeStyle('lineNumbers', value)
+      }
+      bind:fontSize={
+        () => style.fontSize, (value) => changeStyle('fontSize', value)
+      }
       {onminimize}
-      {onclose}
+      onclose={closeWindow}
     />
     <p id="file-window-description" class="sr-only">
       {t('fileWindowDescription')}
@@ -257,14 +362,13 @@
         </div>{/if}
       {#each files as file, index (file.id)}<TabContextMenu
           id={file.id}
-          {index}
           {ids}
           active={file.id === current?.id}
           reloadLabel="reload"
           canReload={!!canReload(file)}
           insideEditor
           onreload={reload}
-          onclose={onremove}
+          onclose={closeTabs}
         >
           <button
             class="file-tab-title tab-title"
@@ -294,7 +398,7 @@
           </button><button
             class="tab-close"
             aria-label={`${t('close')} ${file.entry.name}`}
-            onclick={() => onremove([file.id])}
+            onclick={() => closeTabs([file.id])}
           >
             <X size={13} />
           </button>
@@ -309,7 +413,7 @@
     <TabOverflowMenu
       {ids}
       active={current?.id}
-      onclose={onremove}
+      onclose={closeTabs}
       insideEditor
     />
   </div>
@@ -319,10 +423,7 @@
       id="file-content-welcome"
       aria-labelledby="file-tab-welcome"
     >
-      <div class="editor-empty-state">
-        <FileText size={48} strokeWidth={1.25} />
-        <p>{t('editorWelcome')}</p>
-      </div>
+      <EditorEmptyState icon={FileText} message={t('editorWelcome')} />
     </div>{/if}
   {#each files as file (file.id)}<div
       class="file-window-content"
@@ -332,14 +433,14 @@
       hidden={file.id !== current?.id}
     >
       {#if file.link?.pending}
-        <FileLoadFeedback
-          error={file.link.error}
-          onretry={() => reload(file.id)}
-          disabled={!file.node.online}
-        />
+        {#if file.link.error}<FileLoadFeedback
+            error={file.link.error}
+            onretry={() => reload(file.id)}
+            disabled={!file.node.online}
+          />{/if}
       {:else if file.kind === 'text'}
         {#if editorModule}
-          {#await editorModule}<FileLoadFeedback />{:then editor}<editor.default
+          {#await editorModule then editor}<editor.default
               bind:this={
                 () => editors.get(file.id),
                 (value) => {
@@ -348,31 +449,25 @@
                 }
               }
               {file}
-              {wrapLines}
-              {showLineNumbers}
-              {fontSize}
+              wrapLines={style.wordWrap}
+              showLineNumbers={style.lineNumbers}
+              fontSize={style.fontSize}
               active={shown && file.id === current?.id}
-              {manager}
               {onrequestconfirm}
               {onerror}
+              ondownload={() => download(file)}
             />{:catch failure}<FileLoadFeedback
               error={failure.message}
               onretry={() => reload(file.id)}
               disabled={!file.node.online}
             />{/await}
-        {:else}<FileLoadFeedback />{/if}
+        {/if}
       {:else if file.kind === 'download'}
-        <div class="editor-empty-state">
-          <EyeOff size={48} strokeWidth={1.25} aria-hidden="true" />
-          <p>{t('unsupportedFile')}</p>
-          <button
-            class="primary-button"
-            disabled={!file.node.online}
-            onclick={download}
-          >
-            <Download size={14} aria-hidden="true" />{t('download')}
-          </button>
-        </div>
+        <FileOpenFallback
+          disabled={!file.node.online || !!file.missing || !!file.nodeMissing}
+          onopen={() => openAsText(file)}
+          ondownload={() => download(file)}
+        />
       {:else}<MediaPreview
           bind:this={
             () => previews.get(file.id),
@@ -389,18 +484,20 @@
     </div>{/each}
   <footer class="file-window-footer window-drag-area">
     {#if current}<div class="editor-status-left">
-        <span class="editor-save-state" class:dirty={current?.dirty}>
-          {t(
-            current.loading
-              ? 'loadingFile'
-              : current?.kind !== 'text' || status?.readonly
-                ? 'readOnly'
-                : current?.saving
-                  ? 'savingFile'
-                  : current?.dirty
-                    ? 'unsavedChanges'
-                    : 'savedFile',
-          )}
+        <span
+          class="editor-save-state"
+          class:dirty={saveState === 'unsavedChanges'}
+        >
+          {#if saveState === 'loading' || saveState === 'savingFile'}
+            <LoaderCircle class="spin" size={12} aria-hidden="true" />
+          {:else if saveState === 'readOnly'}
+            <Lock size={12} aria-hidden="true" />
+          {:else if saveState === 'unsavedChanges'}
+            <TriangleAlert size={12} aria-hidden="true" />
+          {:else}
+            <Check size={12} aria-hidden="true" />
+          {/if}
+          {t(saveState)}
         </span>
         <span
           class="editor-status-path"
@@ -425,10 +522,21 @@
           aria-label={t('download')}
           title={t('download')}
           disabled={!current.node.online || current.link?.pending}
-          onclick={download}
+          onclick={() => download()}
         >
           <Download size={14} />
         </button>
       </div>{/if}
   </footer>
 </div>
+
+{#if saveAs}
+  <SaveAsDialog
+    file={saveAs.file}
+    onsave={(path) => saveAs!.editor.saveAs(path)}
+    onclose={() => {
+      saveAs = undefined;
+      content?.focus({ preventScroll: true });
+    }}
+  />
+{/if}

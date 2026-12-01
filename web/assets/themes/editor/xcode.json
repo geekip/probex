@@ -1,0 +1,85 @@
+{
+  "name": "Xcode",
+  "palette": {
+    "light": {
+      "foreground": "#3D3D3D",
+      "styles": [
+        {
+          "tag": ["comment", "quote"],
+          "color": "#707F8D"
+        },
+        {
+          "tag": ["typeName", "typeOperator"],
+          "color": "#aa0d91"
+        },
+        {
+          "tag": ["keyword"],
+          "color": "#aa0d91",
+          "fontWeight": "bold"
+        },
+        {
+          "tag": ["string", "meta"],
+          "color": "#D23423"
+        },
+        {
+          "tag": ["name"],
+          "color": "#032f62"
+        },
+        {
+          "tag": ["typeName"],
+          "color": "#522BB2"
+        },
+        {
+          "tag": ["variableName"],
+          "color": "#23575C"
+        },
+        {
+          "tag": ["definition:variableName"],
+          "color": "#327A9E"
+        },
+        {
+          "tag": ["regexp", "link"],
+          "color": "#0e0eff"
+        }
+      ]
+    },
+    "dark": {
+      "foreground": "#CECFD0",
+      "styles": [
+        {
+          "tag": ["comment", "quote"],
+          "color": "#7F8C98"
+        },
+        {
+          "tag": ["keyword"],
+          "color": "#FF7AB2",
+          "fontWeight": "bold"
+        },
+        {
+          "tag": ["string", "meta"],
+          "color": "#FF8170"
+        },
+        {
+          "tag": ["typeName"],
+          "color": "#DABAFF"
+        },
+        {
+          "tag": ["definition:variableName"],
+          "color": "#6BDFFF"
+        },
+        {
+          "tag": ["name"],
+          "color": "#6BAA9F"
+        },
+        {
+          "tag": ["variableName"],
+          "color": "#ACF2E4"
+        },
+        {
+          "tag": ["regexp", "link"],
+          "color": "#FF8170"
+        }
+      ]
+    }
+  }
+}

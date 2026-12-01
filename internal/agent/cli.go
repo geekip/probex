@@ -12,11 +12,11 @@ import (
 
 func Main(args []string) error {
 	if len(args) == 0 || args[0] != "connect" {
-		return fmt.Errorf("usage: probex connect --server ws[s]://HOST [--key KEY | --name NAME] [--state FILE]")
+		return fmt.Errorf("usage: probex connect --server tcp://HOST:PORT|tls://HOST:PORT [--key KEY | --name NAME] [--state FILE]")
 	}
 	f := flag.NewFlagSet("connect", flag.ContinueOnError)
 	var c Config
-	f.StringVar(&c.Server, "server", "", "server WebSocket URL")
+	f.StringVar(&c.Server, "server", "", "native server address (tcp://HOST:PORT or tls://HOST:PORT)")
 	f.StringVar(&c.Name, "name", "", "stable node name")
 	f.StringVar(&c.State, "state", "probex-state.json", "persistent identity file")
 	f.StringVar(&c.CA, "ca", "", "custom CA certificate file")

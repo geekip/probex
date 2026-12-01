@@ -1,18 +1,15 @@
 package server
 
 import (
-	"bytes"
 	"context"
+	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log"
 	"net"
-	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -36,61 +33,35 @@ func Main(args []string) error {
 	}
 	return manage(args[0], args[1:])
 }
+
 func listen(args []string) error {
 	directory, err := programDirectory()
 	if err != nil {
 		return err
 	}
-	address := "127.0.0.1:17892"
-	if len(args) > 0 && args[0] != "" && args[0][0] != '-' {
-		address = args[0]
-		args = args[1:]
-	}
-	flags := flag.NewFlagSet("listen", flag.ContinueOnError)
-	flags.StringVar(&address, "listen", address, "listen address")
-	admin := flags.String("admin-token", os.Getenv("PROBEX_ADMIN_TOKEN"), "management token")
-	adminFile := flags.String("admin-token-file", "", "management token file")
-	db := flags.String("db", filepath.Join(directory, "probex.db"), "database file")
-	cert := flags.String("tls-cert", "", "TLS certificate file")
-	key := flags.String("tls-key", "", "TLS key file")
-	registration := flags.Bool("allow-registration", true, "allow clients to submit registration requests")
-	autoApprove := flags.Bool("auto-approve", true, "automatically approve new registration requests")
-	enableAgent := flags.Bool("enable-agent", true, "enable the built-in local node")
-	joinTTL := flags.Duration("join-ttl", 24*time.Hour, "join key validity period")
-	if err := flags.Parse(booleanArgs(args)); err != nil {
+	config, preferences, err := listenConfig(args, directory)
+	if err != nil {
 		return err
 	}
-	if flags.NArg() != 0 {
-		return fmt.Errorf("unexpected arguments")
+	joinTTL, err := config.enrollmentTTL()
+	if err != nil {
+		return err
 	}
-	if *joinTTL <= 0 {
-		return fmt.Errorf("--join-ttl must be positive")
+	if (config.TLSCert == "") != (config.TLSKey == "") {
+		return fmt.Errorf("both tls-cert and tls-key required")
 	}
-	if (*cert == "") != (*key == "") {
-		return fmt.Errorf("both --tls-cert and --tls-key required")
-	}
-	if *adminFile != "" {
-		*admin, err = savedAdminToken(*adminFile, false)
-		if err != nil {
-			return err
-		}
-	} else if *admin == "" {
-		path := filepath.Join(directory, "probexd.token")
-		*admin, err = savedAdminToken(path, true)
-		if err != nil {
-			return err
-		}
-		log.Printf("management token: %s", path)
+	if !config.passwordOverride {
+		log.Printf("management password in configuration: %s", preferences.path)
 	}
 
-	store, err := OpenStore(*db)
+	store, err := OpenStore(config.DB)
 	if err != nil {
 		return err
 	}
 	defer store.Close()
 	var publicCertificates []byte
-	if *cert != "" {
-		data, err := os.ReadFile(*cert)
+	if config.TLSCert != "" {
+		data, err := os.ReadFile(config.TLSCert)
 		if err != nil {
 			return err
 		}
@@ -111,12 +82,16 @@ func listen(args []string) error {
 			return fmt.Errorf("TLS file contains no certificates")
 		}
 	}
-	listener, err := net.Listen("tcp", address)
+	listener, err := net.Listen("tcp", config.Listen)
 	if err != nil {
 		return err
 	}
 	defer listener.Close()
-	app, err := New(store, Config{AdminToken: *admin, AllowRegistration: *registration, AutoApprove: *autoApprove, CA: string(publicCertificates), EnrollmentTTL: *joinTTL, LocalNode: *enableAgent})
+	app, err := New(store, Config{
+		Password: config.Password, AllowRegistration: config.AllowRegistration, AutoApprove: config.AutoApprove,
+		CA: string(publicCertificates), EnrollmentTTL: joinTTL, LocalNode: config.EnableAgent, DisableWeb: !config.EnableWeb,
+		settings: preferences, passwordOverride: config.passwordOverride,
+	})
 	if err != nil {
 		return err
 	}
@@ -129,28 +104,18 @@ func listen(args []string) error {
 	if err != nil {
 		return err
 	}
-	httpServer := &http.Server{Addr: address, Handler: app.Handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second}
+	var tlsConfig *tls.Config
+	if config.TLSCert != "" {
+		pair, err := tls.LoadX509KeyPair(config.TLSCert, config.TLSKey)
+		if err != nil {
+			return err
+		}
+		tlsConfig = &tls.Config{Certificates: []tls.Certificate{pair}}
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go func() {
-		<-ctx.Done()
-		app.Close()
-		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := httpServer.Shutdown(shutdown); err != nil {
-			log.Printf("shutdown: %v", err)
-		}
-	}()
 	log.Printf("probexd %s listening on %s", protocol.Version, listener.Addr())
-	if *cert != "" {
-		err = httpServer.ServeTLS(listener, *cert, *key)
-	} else {
-		err = httpServer.Serve(listener)
-	}
-	if errors.Is(err, http.ErrServerClosed) {
-		return nil
-	}
-	return err
+	return app.Serve(ctx, listener, tlsConfig)
 }
 func manage(action string, args []string) error {
 	if action != "cp" && action != "forward" && action != "list" && action != "add" && action != "approve" && action != "reject" && action != "remove" && action != "exec" {
@@ -161,22 +126,22 @@ func manage(action string, args []string) error {
 		forwardMode, args = args[0], args[1:]
 	}
 	f := flag.NewFlagSet(action, flag.ContinueOnError)
-	serverURL := f.String("server", "http://127.0.0.1:17892", "management server URL")
-	token := f.String("admin-token", os.Getenv("PROBEX_ADMIN_TOKEN"), "management token")
-	tokenFile := f.String("admin-token-file", "", "management token file")
+	serverURL := f.String("server", "", "native management address (defaults to the address in the local config)")
+	password := f.String("password", "", "management password (or PROBEX_PASSWORD)")
+	configPath := f.String("config", "", "local server configuration file (default config.json beside the executable)")
 	var name, newName, command string
 	var timeout int
 	if action != "cp" {
 		f.StringVar(&name, "client", "", "node name or ID")
 		f.StringVar(&newName, "name", "", "new node name")
 		f.StringVar(&command, "command", "", "shell command")
-		f.IntVar(&timeout, "timeout", 60, "remote command timeout in seconds")
+		f.IntVar(&timeout, "timeout", 0, "remote command timeout in seconds")
 	}
 	ca := f.String("ca", "", "custom CA file")
 	recursive, force := false, false
 	if action == "cp" {
 		f.Usage = func() {
-			fmt.Fprintln(f.Output(), "Usage: probexd cp [-r] [-f] [--server URL] SOURCE... DESTINATION")
+			fmt.Fprintln(f.Output(), "Usage: probexd cp [-r] [-f] [--server tcp://HOST:PORT|tls://HOST:PORT] SOURCE... DESTINATION")
 			fmt.Fprintln(f.Output(), "Use NAME:PATH or ID:PATH for a node; unprefixed paths belong to the CLI host.")
 			fmt.Fprintln(f.Output(), "Prefix local names containing ':' with './'. Local Windows drive letters take precedence over node names.")
 			f.PrintDefaults()
@@ -230,93 +195,68 @@ func manage(action string, args []string) error {
 	} else if f.NArg() != 0 {
 		return fmt.Errorf("unexpected arguments")
 	}
-	base, err := protocol.Endpoint(*serverURL, false)
+	if !flagWasSet(f, "password") {
+		*password = os.Getenv("PROBEX_PASSWORD")
+	}
+	useConfigEndpoint := !flagWasSet(f, "server")
+	useConfigPassword := *password == "" && (useConfigEndpoint || localManagement(*serverURL))
+	if useConfigEndpoint || useConfigPassword {
+		path := *configPath
+		if path == "" {
+			dir, err := programDirectory()
+			if err != nil {
+				return err
+			}
+			path = filepath.Join(dir, "config.json")
+		}
+		config, err := readConfig(path)
+		if err != nil && (!errors.Is(err, os.ErrNotExist) || *configPath != "" || useConfigPassword) {
+			return err
+		}
+		if useConfigEndpoint {
+			*serverURL, err = config.managementEndpoint()
+			if err != nil {
+				return err
+			}
+			if !flagWasSet(f, "ca") {
+				*ca = configFilePath(filepath.Dir(path), config.TLSCert)
+			}
+		}
+		if useConfigPassword {
+			*password = config.Password
+		}
+	}
+	if _, err := protocol.ParseNativeEndpoint(*serverURL); err != nil {
+		return err
+	}
+	if *password == "" {
+		return fmt.Errorf("management password required: use --password or PROBEX_PASSWORD")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	client, err := dialAdmin(ctx, *serverURL, *password, *ca)
 	if err != nil {
 		return err
 	}
-	local := localManagement(base)
-	if *tokenFile != "" {
-		*token, err = savedAdminToken(*tokenFile, false)
-		if err != nil {
-			return err
-		}
-	} else if *token == "" && local {
-		directory, e := programDirectory()
-		if e != nil {
-			return e
-		}
-		*token, err = savedAdminToken(filepath.Join(directory, "probexd.token"), false)
-		if err != nil {
-			return err
-		}
-	}
-	if *token == "" {
-		return fmt.Errorf("management token required: use --admin-token-file, --admin-token or PROBEX_ADMIN_TOKEN")
-	}
-	client, err := managementClient(base, *ca)
-	if err != nil {
-		return err
-	}
-	client.Timeout = 15 * time.Second
-	explicitServer := false
-	f.Visit(func(v *flag.Flag) {
-		if v.Name == "server" {
-			explicitServer = true
-		}
-	})
-	if !explicitServer {
-		base, err = defaultManagementServer(client, base)
-		if err != nil {
-			return err
-		}
-	}
+	defer client.conn.Close()
 	if action == "cp" {
-		return copyCommand(client, base, *token, paths, recursive, force)
-	}
-	request := func(method, path string, body any, result any) error {
-		var data []byte
-		if body != nil {
-			var err error
-			data, err = json.Marshal(body)
-			if err != nil {
-				return err
-			}
-		}
-		req, err := http.NewRequest(method, base+path, bytes.NewReader(data))
-		if err != nil {
-			return err
-		}
-		req.Header.Set("Authorization", "Bearer "+*token)
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := client.Do(req)
-		if err != nil {
-			return err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode >= 300 {
-			b, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
-			if err != nil {
-				return err
-			}
-			return fmt.Errorf("server %d: %s", resp.StatusCode, b)
-		}
-		return json.NewDecoder(resp.Body).Decode(result)
+		return copyNativeCommand(ctx, client, paths, recursive, force)
 	}
 	if action == "forward" {
-		return forwardCommand(forwardMode, args, pairs, name, request)
+		return forwardCommand(ctx, forwardMode, args, pairs, name, client)
 	}
 	if action == "add" {
 		var result struct {
 			Key string `json:"key"`
 		}
-		if err := request("POST", "/api/nodes", map[string]string{"name": newName}, &result); err != nil {
+		if err := client.call(ctx, "nodes.add", "", "", map[string]string{"name": newName}, &result); err != nil {
 			return err
 		}
 		fmt.Println(result.Key)
 		return nil
 	}
 	var nodes []protocol.Node
-	if err := request("GET", "/api/nodes", nil, &nodes); err != nil {
+	if err := client.call(ctx, "nodes.list", "", "", nil, &nodes); err != nil {
 		return err
 	}
 	if action == "list" {
@@ -337,7 +277,7 @@ func manage(action string, args []string) error {
 	node := &selected
 	if action == "approve" || action == "reject" {
 		var updated protocol.Node
-		if err := request("POST", "/api/nodes/"+node.ID+"/"+action, map[string]string{}, &updated); err != nil {
+		if err := client.call(ctx, "nodes."+action, node.ID, "", map[string]string{}, &updated); err != nil {
 			return err
 		}
 		fmt.Printf("%s\t%s\n", updated.Name, updated.Status)
@@ -345,27 +285,14 @@ func manage(action string, args []string) error {
 	}
 	if action == "remove" {
 		var result map[string]bool
-		if err := request("DELETE", "/api/nodes/"+node.ID, nil, &result); err != nil {
+		if err := client.call(ctx, "nodes.remove", node.ID, "", nil, &result); err != nil {
 			return err
 		}
 		fmt.Println("removed", node.Name)
 		return nil
 	}
 	var c protocol.Command
-	if err := request("POST", "/api/nodes/"+node.ID+"/commands", map[string]any{"command": command, "timeout_seconds": timeout}, &c); err != nil {
-		return err
-	}
-	fmt.Fprintln(os.Stderr, "command", c.ID)
-	for !protocol.Terminal(c.Status) {
-		time.Sleep(500 * time.Millisecond)
-		if err := request("GET", "/api/commands/"+c.ID, nil, &c); err != nil {
-			return err
-		}
-	}
-	if _, err := os.Stdout.Write(c.Stdout); err != nil {
-		return err
-	}
-	if _, err := os.Stderr.Write(c.Stderr); err != nil {
+	if err := client.request(ctx, "commands.exec", node.ID, "", commandInput{Command: command, TimeoutSeconds: timeout}, &c, commandOutput); err != nil {
 		return err
 	}
 	if c.Truncated {

@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -278,171 +277,138 @@ func (s *Server) forwardStatus(f Forward) Forward {
 	}
 	return f
 }
-func (s *Server) forwardAPI(w http.ResponseWriter, r *http.Request, path string) {
-	if path == "forwards" && r.Method == "GET" {
-		s.forwardsMu.Lock()
-		defer s.forwardsMu.Unlock()
-		list, err := s.store.forwards(s.config.LocalNode)
-		if err != nil {
-			s.databaseError(w, err)
-			return
-		}
-		result := []Forward{}
-		node := r.URL.Query().Get("node_id")
-		for _, f := range list {
-			if node == "" || node == f.NodeID {
-				result = append(result, s.forwardStatus(f))
-			}
-		}
-		writeJSON(w, 200, result)
-		return
-	}
-	if (path == "forwards" && r.Method == "POST") || (strings.HasPrefix(path, "forwards/") && r.Method == "PUT") {
-		var body struct {
-			NodeID     string `json:"node_id"`
-			Name       string `json:"name"`
-			Protocol   string `json:"protocol"`
-			ListenAddr string `json:"listen_addr"`
-			TargetHost string `json:"target_host"`
-			TargetPort int    `json:"target_port"`
-		}
-		if !decode(w, r, &body) {
-			return
-		}
-		f := Forward{Name: body.Name, NodeID: body.NodeID, Protocol: body.Protocol, ListenAddr: body.ListenAddr, TargetHost: body.TargetHost, TargetPort: body.TargetPort}
-		if err := validateForward(&f); err != nil {
-			problem(w, 400, err.Error())
-			return
-		}
-		s.forwardOpsMu.Lock()
-		defer s.forwardOpsMu.Unlock()
-		s.forwardsMu.Lock()
-		defer s.forwardsMu.Unlock()
-		s.mu.Lock()
-		closed := s.closed
-		s.mu.Unlock()
-		if closed {
-			problem(w, 503, "server stopping")
-			return
-		}
-		if r.Method == "PUT" {
-			f.ID = strings.TrimPrefix(path, "forwards/")
-			if !protocol.ValidNodeID(f.ID) {
-				problem(w, 400, "invalid forward ID")
-				return
-			}
-			previous, err := s.store.forward(f.ID)
-			if err != nil {
-				s.lookupError(w, err)
-				return
-			}
-			if body.NodeID != "" && body.NodeID != previous.NodeID {
-				problem(w, 400, "cannot change forward node")
-				return
-			}
-			f.NodeID, f.CreatedAt = previous.NodeID, previous.CreatedAt
-		}
-		if !s.nodeEnabled(f.NodeID) {
-			problem(w, http.StatusNotFound, "node not found")
-			return
-		}
-		n, err := s.store.node(f.NodeID)
-		if err != nil {
-			s.lookupError(w, err)
-			return
-		}
-		if n.Admission != "approved" {
-			problem(w, 409, "node is not approved")
-			return
-		}
-		f.NodeID, f.NodeName = n.ID, n.Name
-		conflict, err := s.store.forwardConflict(f)
-		if err != nil {
-			s.databaseError(w, err)
-			return
-		}
-		if conflict {
-			forwardPortError(w, "forward listen address already configured")
-			return
-		}
-		previous := s.forwards[f.ID]
-		var keep forwardSockets
-		if previous != nil && previous.config.ListenAddr == f.ListenAddr && previous.listenError == "" {
-			keep = previous.forwardSockets
-		}
-		sockets, err := listenForward(f, keep)
-		if err != nil {
-			forwardPortError(w, err.Error())
-			return
-		}
-		status := http.StatusCreated
-		if r.Method == "PUT" {
-			err = s.store.updateForward(f)
-			status = http.StatusOK
-		} else {
-			err = s.store.insertForward(&f)
-		}
-		if err != nil {
-			sockets.closeExcept(keep)
-			if isUniqueConstraint(err) {
-				forwardPortError(w, "forward listen address already configured")
-			} else {
-				s.databaseError(w, err)
-			}
-			return
-		}
-		if previous != nil && previous.listenError == "" && previous.config.Protocol == f.Protocol && previous.config.ListenAddr == f.ListenAddr && previous.config.TargetHost == f.TargetHost && previous.config.TargetPort == f.TargetPort {
-			s.publishUpdate("forwards", f.NodeID, f.ID)
-			writeJSON(w, status, s.forwardStatus(f))
-			return
-		}
-		delete(s.forwards, f.ID)
-		s.forwardsMu.Unlock()
-		if previous != nil {
-			previous.stop(sockets)
-		}
-		s.forwardsMu.Lock()
-		s.startForward(f, sockets, nil)
-		s.publishUpdate("forwards", f.NodeID, f.ID)
-		writeJSON(w, status, s.forwardStatus(f))
-		return
-	}
-	if strings.HasPrefix(path, "forwards/") && r.Method == "DELETE" {
-		id := strings.TrimPrefix(path, "forwards/")
-		if !protocol.ValidNodeID(id) {
-			problem(w, 400, "invalid forward ID")
-			return
-		}
-		s.forwardOpsMu.Lock()
-		defer s.forwardOpsMu.Unlock()
-		s.forwardsMu.Lock()
-		err := s.store.deleteForward(id)
-		run := s.forwards[id]
-		if err == nil {
-			delete(s.forwards, id)
-		}
-		s.forwardsMu.Unlock()
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				problem(w, 404, "forward not found")
-			} else {
-				s.databaseError(w, err)
-			}
-			return
-		}
-		if run != nil {
-			run.stop(forwardSockets{})
-			s.publishUpdate("forwards", run.config.NodeID, id)
-		}
-		writeJSON(w, 200, map[string]bool{"ok": true})
-		return
-	}
-	problem(w, 405, "method not allowed")
-}
 
-func forwardPortError(w http.ResponseWriter, detail string) {
-	writeJSON(w, http.StatusConflict, map[string]string{
-		"code":  "forward_port_unavailable",
-		"error": detail,
-	})
+func (s *Server) listForwards(node string) ([]Forward, error) {
+	s.forwardsMu.Lock()
+	defer s.forwardsMu.Unlock()
+	list, err := s.store.forwards(s.config.LocalNode)
+	if err != nil {
+		return nil, err
+	}
+	result := []Forward{}
+
+	for _, f := range list {
+		if node == "" || node == f.NodeID {
+			result = append(result, s.forwardStatus(f))
+		}
+	}
+	return result, nil
+}
+func (s *Server) forwardWithStatus(node, id string) (Forward, error) {
+	s.forwardsMu.Lock()
+	defer s.forwardsMu.Unlock()
+	f, err := s.store.forward(id)
+	if err != nil {
+		return f, err
+	}
+	if f.NodeID != node {
+		return Forward{}, sql.ErrNoRows
+	}
+	return s.forwardStatus(f), nil
+}
+func (s *Server) saveForward(id string, f Forward) (Forward, error) {
+	f.ID = id
+	if err := validateForward(&f); err != nil {
+		return Forward{}, operationError(400, "invalid_forward", err.Error())
+	}
+	s.forwardOpsMu.Lock()
+	defer s.forwardOpsMu.Unlock()
+	s.forwardsMu.Lock()
+	defer s.forwardsMu.Unlock()
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return Forward{}, operationError(503, "invalid_forward", "server stopping")
+	}
+	if id != "" {
+		f.ID = id
+		if !protocol.ValidNodeID(f.ID) {
+			return Forward{}, operationError(400, "invalid_forward", "invalid forward ID")
+		}
+		previous, err := s.store.forward(f.ID)
+		if err != nil {
+			return Forward{}, err
+		}
+		if f.NodeID != "" && f.NodeID != previous.NodeID {
+			return Forward{}, operationError(400, "invalid_forward", "cannot change forward node")
+		}
+		f.NodeID, f.CreatedAt = previous.NodeID, previous.CreatedAt
+	}
+	if !s.nodeEnabled(f.NodeID) {
+		return Forward{}, operationError(http.StatusNotFound, "invalid_forward", "node not found")
+	}
+	n, err := s.store.node(f.NodeID)
+	if err != nil {
+		return Forward{}, err
+	}
+	if n.Admission != "approved" {
+		return Forward{}, operationError(409, "invalid_forward", "node is not approved")
+	}
+	f.NodeID, f.NodeName = n.ID, n.Name
+	conflict, err := s.store.forwardConflict(f)
+	if err != nil {
+		return Forward{}, err
+	}
+	if conflict {
+		return Forward{}, operationError(409, "forward_port_unavailable", "forward listen address already configured")
+	}
+	previous := s.forwards[f.ID]
+	var keep forwardSockets
+	if previous != nil && previous.config.ListenAddr == f.ListenAddr && previous.listenError == "" {
+		keep = previous.forwardSockets
+	}
+	sockets, err := listenForward(f, keep)
+	if err != nil {
+		return Forward{}, operationError(409, "forward_port_unavailable", err.Error())
+	}
+
+	if id != "" {
+		err = s.store.updateForward(f)
+
+	} else {
+		err = s.store.insertForward(&f)
+	}
+	if err != nil {
+		sockets.closeExcept(keep)
+		if isUniqueConstraint(err) {
+			return Forward{}, operationError(409, "forward_port_unavailable", "forward listen address already configured")
+		}
+		return Forward{}, err
+	}
+	if previous != nil && previous.listenError == "" && previous.config.Protocol == f.Protocol && previous.config.ListenAddr == f.ListenAddr && previous.config.TargetHost == f.TargetHost && previous.config.TargetPort == f.TargetPort {
+		s.publishUpdate("forwards", f.NodeID, f.ID)
+		return s.forwardStatus(f), nil
+	}
+	delete(s.forwards, f.ID)
+	s.forwardsMu.Unlock()
+	if previous != nil {
+		previous.stop(sockets)
+	}
+	s.forwardsMu.Lock()
+	s.startForward(f, sockets, nil)
+	s.publishUpdate("forwards", f.NodeID, f.ID)
+	return s.forwardStatus(f), nil
+}
+func (s *Server) removeForward(id string) error {
+	if !protocol.ValidNodeID(id) {
+		return operationError(400, "invalid_forward", "invalid forward ID")
+	}
+	s.forwardOpsMu.Lock()
+	defer s.forwardOpsMu.Unlock()
+	s.forwardsMu.Lock()
+	err := s.store.deleteForward(id)
+	run := s.forwards[id]
+	if err == nil {
+		delete(s.forwards, id)
+	}
+	s.forwardsMu.Unlock()
+	if err != nil {
+		return err
+	}
+	if run != nil {
+		run.stop(forwardSockets{})
+		s.publishUpdate("forwards", run.config.NodeID, id)
+	}
+	return nil
 }

@@ -6,3 +6,9 @@ import "embed"
 //
 //go:embed dist
 var Assets embed.FS
+
+//go:embed assets/settings-defaults.json
+var DefaultSettings []byte
+
+//go:embed assets/shortcut-defaults.json
+var DefaultShortcuts []byte

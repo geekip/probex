@@ -1,0 +1,17 @@
+{
+  "save": "Mod+S",
+  "saveAs": "Mod+Shift+S",
+  "searchEditor": "Mod+F",
+  "copyTerminal": "Mod+C",
+  "pasteTerminal": "Mod+V",
+  "searchTerminal": "Mod+F",
+  "clearTerminal": "Mod+Backspace",
+  "openFile": "Enter",
+  "cutFiles": "Mod+X",
+  "copyFiles": "Mod+C",
+  "pasteFiles": "Mod+V",
+  "searchFiles": "Mod+F",
+  "copyPath": "Mod+Shift+C",
+  "deleteFiles": "Mod+Backspace",
+  "selectFiles": "Mod+A"
+}

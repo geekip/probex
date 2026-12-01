@@ -1,9 +1,13 @@
 <script lang="ts">
+  import { rpc } from '@/shared/rpc';
   import PendingLabel from '@/shared/components/PendingLabel.svelte';
   import { untrack } from 'svelte';
   import { Dialog, DropdownMenu } from 'bits-ui';
   import { Check, ChevronDown } from '@lucide/svelte';
-  import { api, ApiError } from '@/shared/api';
+  import { ApiError } from '@/shared/api';
+  import Feedback from '@/shared/components/Feedback.svelte';
+  import { formFields } from '@/shared/form-fields.svelte';
+  import { useNotice } from '@/shared/notice';
   import type { Node } from '@/features/nodes/types';
   import {
     parseAddress,
@@ -33,37 +37,45 @@
     listen = $state(initial?.listen_addr || '127.0.0.1:'),
     target = $state(initial ? targetAddress(initial) : '127.0.0.1:'),
     busy = $state(false),
-    portError = $state(''),
     error = $state('');
   const id = $props.id();
+  const fields = formFields();
+  const notify = useNotice();
   async function save(event: SubmitEvent) {
     event.preventDefault();
-    if (busy) return;
-    busy = true;
-    portError = '';
+    if (busy || !fields.validate(event.currentTarget as HTMLFormElement))
+      return;
     error = '';
+    const destination = parseAddress(target);
+    const source = parseAddress(listen);
+    if (!source || !destination) {
+      fields.set(
+        id + (source ? '-target' : '-listen'),
+        t('forwardAddressField'),
+      );
+      return;
+    }
+    busy = true;
     try {
-      const destination = parseAddress(target);
-      if (!parseAddress(listen) || !destination)
-        throw new Error(t('invalidForwardAddress'));
-      await api(initial ? `forwards/${initial.id}` : 'forwards', {
-        method: initial ? 'PUT' : 'POST',
-        body: JSON.stringify({
+      await rpc(initial ? 'forwards.update' : 'forwards.create', {
+        target: initial?.id,
+        params: {
           node_id: node.id,
           name: name.trim(),
           protocol,
           listen_addr: listen.trim(),
           target_host: destination.host,
           target_port: destination.port,
-        }),
+        },
       });
       onclose();
+      notify(t('changesSaved'), 'success');
     } catch (failure) {
       if (
         failure instanceof ApiError &&
         failure.code === 'forward_port_unavailable'
       )
-        portError = failure.message;
+        fields.set(id + '-listen', failure.message);
       else error = (failure as Error).message;
     } finally {
       busy = false;
@@ -98,75 +110,98 @@
           </Dialog.Description>
         </div>
       </div>
-      <form class="join-content forward-form" onsubmit={save}>
-        <label for={id + '-name'}>{t('forwardName')}</label><input
-          id={id + '-name'}
-          bind:value={name}
-          required
-          disabled={busy}
-          autocomplete="off"
-        />
-        <label for={id + '-protocol'}>{t('forwardProtocol')}</label>
-        <DropdownMenu.Root>
-          <DropdownMenu.Trigger
-            id={id + '-protocol'}
-            class="forward-select"
+      <form
+        class="join-content forward-form"
+        novalidate
+        onsubmit={save}
+        oninput={fields.clearInput}
+      >
+        <div class="form-field">
+          <label for={id + '-name'}>{t('forwardName')}</label><input
+            id={id + '-name'}
+            bind:value={name}
+            required
             disabled={busy}
-          >
-            {protocol.toUpperCase()}<ChevronDown size={14} />
-          </DropdownMenu.Trigger>
-          <DropdownMenu.Portal>
-            <DropdownMenu.Content
-              class="menu forward-protocol-menu"
-              sideOffset={4}
-              align="start"
+            autocomplete="off"
+            {...fields.attrs(id + '-name')}
+          />
+          <Feedback
+            id={id + '-name-feedback'}
+            message={fields.message(id + '-name')}
+            placement="field"
+          />
+        </div>
+        <div class="form-field">
+          <label for={id + '-protocol'}>{t('forwardProtocol')}</label>
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger
+              id={id + '-protocol'}
+              class="forward-select"
+              disabled={busy}
             >
-              <DropdownMenu.RadioGroup
-                value={protocol}
-                onValueChange={(value) => {
-                  protocol = value as ForwardProtocol;
-                  portError = '';
-                }}
+              {protocol.toUpperCase()}<ChevronDown size={14} />
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Portal>
+              <DropdownMenu.Content
+                class="menu forward-protocol-menu"
+                sideOffset={4}
+                align="start"
               >
-                {#each protocols as option}<DropdownMenu.RadioItem
-                    class="menu-item"
-                    value={option.value}
-                  >
-                    <span>
-                      {option.label}
-                    </span>{#if protocol === option.value}<Check
-                        size={13}
-                      />{/if}
-                  </DropdownMenu.RadioItem>{/each}
-              </DropdownMenu.RadioGroup>
-            </DropdownMenu.Content>
-          </DropdownMenu.Portal>
-        </DropdownMenu.Root>
-        <label for={id + '-listen'}>{t('listenAddress')}</label><input
-          id={id + '-listen'}
-          bind:value={listen}
-          oninput={() => (portError = '')}
-          placeholder="127.0.0.1:2222"
-          required
-          disabled={busy}
-          aria-invalid={!!portError}
-          aria-describedby={portError ? id + '-listen-error' : undefined}
-          autocomplete="off"
-        />
-        {#if portError}
-          <p id={id + '-listen-error'} class="inline-error" role="alert">
-            {t('forwardPortUnavailable')} · {portError}
-          </p>
-        {/if}
-        <label for={id + '-target'}>{t('nodeTarget')}</label><input
-          id={id + '-target'}
-          bind:value={target}
-          placeholder="127.0.0.1:22"
-          required
-          disabled={busy}
-          autocomplete="off"
-        />
-        {#if error}<p class="inline-error" role="alert">{error}</p>{/if}
+                <DropdownMenu.RadioGroup
+                  value={protocol}
+                  onValueChange={(value) => {
+                    protocol = value as ForwardProtocol;
+                    fields.clear(id + '-listen');
+                  }}
+                >
+                  {#each protocols as option}<DropdownMenu.RadioItem
+                      class="menu-item"
+                      value={option.value}
+                    >
+                      <span>
+                        {option.label}
+                      </span>{#if protocol === option.value}<Check
+                          size={13}
+                        />{/if}
+                    </DropdownMenu.RadioItem>{/each}
+                </DropdownMenu.RadioGroup>
+              </DropdownMenu.Content>
+            </DropdownMenu.Portal>
+          </DropdownMenu.Root>
+        </div>
+        <div class="form-field">
+          <label for={id + '-listen'}>{t('listenAddress')}</label><input
+            id={id + '-listen'}
+            bind:value={listen}
+            placeholder="127.0.0.1:2222"
+            required
+            disabled={busy}
+            {...fields.attrs(id + '-listen')}
+            autocomplete="off"
+          />
+          <Feedback
+            id={id + '-listen-feedback'}
+            message={fields.message(id + '-listen')}
+            placement="field"
+          />
+        </div>
+        <div class="form-field">
+          <label for={id + '-target'}>{t('nodeTarget')}</label><input
+            id={id + '-target'}
+            bind:value={target}
+            placeholder="127.0.0.1:22"
+            required
+            disabled={busy}
+            autocomplete="off"
+            {...fields.attrs(id + '-target')}
+          />
+          <Feedback
+            id={id + '-target-feedback'}
+            message={fields.message(id + '-target')}
+            placement="field"
+          />
+        </div>
+        <Feedback message={error} />
         <div class="dialog-actions">
           <button
             type="button"

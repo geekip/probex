@@ -1,4 +1,4 @@
-import { t, type Message } from '@/shared/settings.svelte';
+import { language } from './settings.svelte';
 
 export class ApiError extends Error {
   constructor(
@@ -17,25 +17,16 @@ export async function api<T>(
   path: string,
   options: RequestInit = {},
 ): Promise<T> {
-  const response = await fetch(`/api/${path}`, {
-    ...options,
-    headers: { 'Content-Type': 'application/json', ...options.headers },
-  });
+  const headers = new Headers(options.headers);
+  headers.set('Content-Type', 'application/json');
+  headers.set('Accept-Language', language());
+  const response = await fetch(`/api/${path}`, { ...options, headers });
   const value = await response.json();
   if (response.status === 401) unauthorized();
   if (!response.ok) {
-    const messages: Record<string, Message> = {
-      'invalid token': 'loginError',
-      'node name already exists': 'nameTaken',
-      'invalid node name': 'invalidName',
-      'node admission state does not allow this operation': 'admissionError',
-      'node offline or busy': 'busy',
-    };
     throw new ApiError(
       response.status,
-      messages[value.error]
-        ? t(messages[value.error])
-        : value.error || `HTTP ${response.status}`,
+      value.error || `HTTP ${response.status}`,
       value.code,
     );
   }

@@ -2,15 +2,19 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"probex/internal/protocol"
+	"probex/internal/webtext"
 	"sync"
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/coder/websocket/wsjson"
 )
+
+// Limit each terminal to 128 KiB of unacknowledged output (16 × ChunkSize).
+const terminalOutputWindow = 16
 
 type terminalPeer struct {
 	id     string
@@ -26,48 +30,59 @@ func (t *terminalPeer) event(m protocol.Message) {
 		t.cancel()
 	}
 }
-func (s *Server) terminal(w http.ResponseWriter, r *http.Request, nodeID string) {
-	if r.Header.Get("Origin") != "" && !sameOrigin(r) {
-		problem(w, 403, "origin rejected")
-		return
-	}
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	t := &terminalPeer{id: protocol.RandomID(), cancel: cancel, events: make(chan protocol.Message, 16), exit: make(chan protocol.Message, 1)}
-	sessionID, _ := ctx.Value(sessionKey{}).(string)
+func (s *Server) reserveTerminal(nodeID string, cancel context.CancelFunc) (*peer, *terminalPeer, error) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	p := s.peers[nodeID]
 	if s.closed || p == nil || p.ctx.Err() != nil || len(p.terminals) >= protocol.MaxTerminals {
-		s.mu.Unlock()
-		problem(w, 409, "node offline or terminal limit reached (8)")
-		return
+		return nil, nil, operationError(409, "terminal_unavailable", "node offline or terminal limit reached (8)")
 	}
-	expiry := s.sessions[sessionID]
-	if sessionID != "" && !time.Now().Before(expiry) {
-		s.mu.Unlock()
-		problem(w, 401, "login expired")
-		return
-	}
+	t := &terminalPeer{id: protocol.RandomID(), cancel: cancel, events: make(chan protocol.Message, 16), exit: make(chan protocol.Message, 1)}
 	p.terminals[t.id] = t
 	s.agents.Add(1)
+	return p, t, nil
+}
+
+func (s *Server) releaseTerminal(p *peer, terminal *terminalPeer) {
+	s.mu.Lock()
+	delete(p.terminals, terminal.id)
 	s.mu.Unlock()
-	defer s.agents.Done()
-	defer func() { s.mu.Lock(); delete(p.terminals, t.id); s.mu.Unlock() }()
-	stopPeer := context.AfterFunc(p.ctx, cancel)
-	defer stopPeer()
+	s.agents.Done()
+}
+
+func (s *Server) terminal(w http.ResponseWriter, r *http.Request, nodeID string) {
+	if r.Header.Get("Origin") != "" && !sameOrigin(r) {
+		problem(w, r, 403, "origin rejected")
+		return
+	}
+	base, _ := withWebLanguage(r.Context(), r)
+	ctx, cancel := context.WithCancel(base)
+	defer cancel()
+	sessionID, _ := ctx.Value(sessionKey{}).(string)
+	s.mu.Lock()
+	expiry := s.sessions[sessionID]
+	s.mu.Unlock()
 	if sessionID != "" {
+		if !time.Now().Before(expiry) {
+			problem(w, r, 401, "login expired")
+			return
+		}
 		var deadline context.CancelFunc
 		ctx, deadline = context.WithDeadline(ctx, expiry)
 		defer deadline()
 	}
+	p, terminal, err := s.reserveTerminal(nodeID, cancel)
+	if err != nil {
+		fileProblem(w, r, 409, "terminal_unavailable", err.Error())
+		return
+	}
+	defer s.releaseTerminal(p, terminal)
 	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
 	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(protocol.MaxMessage)
-	stopSocket := context.AfterFunc(ctx, func() { conn.CloseNow() })
-	defer stopSocket()
 	s.mu.Lock()
 	if sessionID != "" {
 		if _, ok := s.sessions[sessionID]; !ok {
@@ -78,23 +93,15 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request, nodeID string)
 	}
 	s.mu.Unlock()
 	defer func() { s.mu.Lock(); delete(s.terminals, conn); s.mu.Unlock() }()
-	var workers sync.WaitGroup
-	// Stop all writers before the handler returns, including a blocked browser.
-	defer func() { cancel(); conn.CloseNow(); workers.Wait() }()
-	workers.Add(1)
+	stopSocket := context.AfterFunc(ctx, func() { conn.CloseNow() })
+	defer stopSocket()
 	go func() {
-		defer workers.Done()
 		ticker := time.NewTicker(20 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case m := <-t.events:
-				if err := send(ctx, conn, m); err != nil {
-					cancel()
-					return
-				}
 			case <-ticker.C:
 				ping, done := context.WithTimeout(ctx, 10*time.Second)
 				err := conn.Ping(ping)
@@ -106,23 +113,77 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request, nodeID string)
 			}
 		}
 	}()
-	stream, err := s.openStream(ctx, nodeID, protocol.Message{Purpose: "terminal", Target: t.id, Cols: 80, Rows: 24, CWD: r.URL.Query().Get("cwd")})
+	s.runBrowserTerminal(ctx, cancel, conn, nodeID, r.URL.Query().Get("cwd"), p, terminal, false)
+}
+
+func (s *Server) serveWebTerminal(ctx context.Context, cancel context.CancelFunc, conn browserPackets, nodeID, cwd string) {
+	p, terminal, err := s.reserveTerminal(nodeID, cancel)
 	if err != nil {
-		send(ctx, conn, protocol.Message{Type: "term_exit", ID: t.id, Error: err.Error()})
+		writeBrowserJSON(ctx, conn, protocol.Message{Type: "term_exit", Error: webtext.Message(webChinese(ctx), "terminal_unavailable", err.Error())})
 		return
 	}
-	defer stream.Close()
-	workers.Add(1)
+	defer s.releaseTerminal(p, terminal)
+	s.runBrowserTerminal(ctx, cancel, conn, nodeID, cwd, p, terminal, true)
+}
+
+func (s *Server) runBrowserTerminal(ctx context.Context, cancel context.CancelFunc, conn browserPackets, nodeID, cwd string, p *peer, t *terminalPeer, shared bool) {
+	stopPeer := context.AfterFunc(p.ctx, cancel)
+	defer stopPeer()
+	stream, err := s.openStream(ctx, nodeID, protocol.Message{Purpose: "terminal", Target: t.id, Cols: 80, Rows: 24, CWD: cwd})
+	if err != nil {
+		writeBrowserJSON(ctx, conn, protocol.Message{Type: "term_exit", ID: t.id, Error: webtext.Message(webChinese(ctx), "terminal_start_failed", err.Error())})
+		return
+	}
+	stopStream := context.AfterFunc(ctx, func() { stream.Close() })
+	defer stopStream()
+	if shared && writeBrowserJSON(ctx, conn, protocol.Message{Type: "term_ready", ID: t.id}) != nil {
+		stream.Close()
+		return
+	}
+	var workers sync.WaitGroup
+	defer func() { cancel(); stream.Close(); workers.Wait() }()
+	workers.Add(2)
 	go func() {
 		defer workers.Done()
-		data := make([]byte, protocol.ChunkSize)
 		for {
-			n, err := stream.Read(data)
-			if n > 0 {
-				if err := send(ctx, conn, protocol.Message{Type: "term_output", ID: t.id, Data: data[:n]}); err != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case m := <-t.events:
+				if err := writeBrowserJSON(ctx, conn, m); err != nil {
 					cancel()
 					return
 				}
+			}
+		}
+	}()
+	ack := make(chan struct{}, terminalOutputWindow)
+	go func() {
+		defer workers.Done()
+		waitAck := func() bool {
+			select {
+			case <-ack:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+		data := make([]byte, protocol.ChunkSize)
+		pending := 0
+		for {
+			if pending == terminalOutputWindow {
+				if !waitAck() {
+					return
+				}
+				pending--
+			}
+			n, err := stream.Read(data)
+			if n > 0 {
+				if err := conn.Write(ctx, websocket.MessageBinary, data[:n]); err != nil {
+					cancel()
+					return
+				}
+				pending++
 			}
 			if err != nil {
 				if err != io.EOF {
@@ -132,52 +193,73 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request, nodeID string)
 				break
 			}
 		}
-		select {
-		case result := <-t.exit:
-			if err := stream.CloseWrite(); err != nil {
-				cancel()
+		// All output must be parsed before telling the browser the shell exited.
+		for range pending {
+			if !waitAck() {
 				return
 			}
-			if err := send(ctx, conn, result); err == nil {
-				conn.Close(websocket.StatusNormalClosure, "shell exited")
+		}
+		select {
+		case result := <-t.exit:
+			code := result.Code
+			if code == "" {
+				code = "terminal_failed"
+			}
+			result.Error = webtext.Message(webChinese(ctx), code, result.Error)
+			if stream.CloseWrite() == nil && writeBrowserJSON(ctx, conn, result) == nil {
+				if legacy, ok := conn.(*websocket.Conn); ok {
+					legacy.Close(websocket.StatusNormalClosure, "shell exited")
+				}
 			}
 			cancel()
 		case <-ctx.Done():
 		}
 	}()
 	for {
-		var m protocol.Message
-		if err := wsjson.Read(ctx, conn, &m); err != nil {
+		kind, b, err := conn.Read(ctx)
+		if err != nil {
 			return
 		}
-		switch m.Type {
-		case "input":
-			if len(m.Data) > protocol.ChunkSize {
-				conn.Close(websocket.StatusPolicyViolation, "input too large")
+		if kind == websocket.MessageBinary {
+			if len(b) > protocol.ChunkSize {
 				return
 			}
-			if _, err := stream.Write(m.Data); err != nil {
+			if _, err := stream.Write(b); err != nil {
+				return
+			}
+			if shared && writeBrowserJSON(ctx, conn, protocol.Message{Type: "term_input_ack"}) != nil {
 				return
 			}
 			continue
+		}
+		if string(b) == "ack" {
+			select {
+			case ack <- struct{}{}:
+			default:
+			}
+			continue
+		}
+		var m protocol.Message
+		if err := json.Unmarshal(b, &m); err != nil {
+			return
+		}
+		switch m.Type {
 		case "resize":
 			if m.Cols < 1 || m.Cols > 1000 || m.Rows < 1 || m.Rows > 1000 {
-				conn.Close(websocket.StatusPolicyViolation, "invalid dimensions")
 				return
 			}
 			m.Type = "term_resize"
 		case "close":
 			m.Type = "term_close"
 		default:
-			conn.Close(websocket.StatusPolicyViolation, "invalid terminal message")
 			return
 		}
 		m.ID = t.id
 		if ctx.Err() != nil {
 			return
 		}
-		if err := send(p.ctx, p.conn, m); err != nil {
-			p.conn.CloseNow()
+		if err := p.send(p.ctx, m); err != nil {
+			p.conn.Close()
 			return
 		}
 	}

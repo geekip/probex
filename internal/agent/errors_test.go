@@ -12,8 +12,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"probex/internal/protocol"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestConnectionDiagnostics(t *testing.T) {
@@ -37,31 +39,36 @@ func TestConnectionDiagnostics(t *testing.T) {
 }
 
 func TestRegistrationDiagnostics(t *testing.T) {
-	for _, test := range []struct {
-		status int
-		body   string
-		want   string
-	}{
-		{403, `{"error":"registration disabled"}`, "does not allow self-registration"},
-		{409, `{"error":"node name already exists"}`, "different --name"},
-		{400, `{"error":"invalid node name"}`, "1–64 bytes"},
-		{403, `{"admission":"rejected"}`, "--rejoin"},
-		{403, `{"admission":"deleted"}`, "--rejoin"},
-		{400, "Client sent an HTTP request to an HTTPS server.\n", "requires TLS"},
-		{404, "<html>Wrong proxy location</html>", "reverse proxy"},
-		{403, `{"error":`, "unexpected server response"},
+	for _, test := range []struct{ message, want string }{
+		{"registration disabled", "does not allow self-registration"},
+		{"node name already exists", "different --name"},
+		{"invalid node name", "1–64 bytes"},
+		{"node not found", "--rejoin"},
 	} {
-		t.Run(test.want, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json; charset=utf-8")
-				if strings.HasPrefix(test.body, "Client") || strings.HasPrefix(test.body, "<") {
-					w.Header().Set("Content-Type", "text/plain")
+		t.Run(test.message, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			go func() {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
 				}
-				w.WriteHeader(test.status)
-				fmt.Fprint(w, test.body)
-			}))
-			defer server.Close()
-			err := Run(context.Background(), Config{Server: server.URL, Name: "node", State: filepath.Join(t.TempDir(), "state.json")})
+				defer conn.Close()
+				if _, err := protocol.ReadNativeHello(conn); err != nil {
+					t.Error(err)
+					return
+				}
+				err = protocol.WriteFrameJSON(conn, protocol.Message{Type: "error", Code: "denied", Error: test.message})
+				if err != nil {
+					t.Error(err)
+				}
+			}()
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			err = Run(ctx, Config{Server: "tcp://" + ln.Addr().String(), Name: "node", State: filepath.Join(t.TempDir(), "state.json")})
 			var permanent *permanentError
 			if !errors.As(err, &permanent) || !strings.Contains(err.Error(), test.want) {
 				t.Fatal("not actionable or did not stop", err)
@@ -73,20 +80,25 @@ func TestRegistrationDiagnostics(t *testing.T) {
 func TestTLSProtocolMismatchStops(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) }))
 	defer server.Close()
-	err := Run(context.Background(), Config{Server: strings.Replace(server.URL, "http://", "wss://", 1), Name: "node", State: filepath.Join(t.TempDir(), "state.json")})
+	err := Run(context.Background(), Config{Server: "tls://" + server.Listener.Addr().String(), Name: "node", State: filepath.Join(t.TempDir(), "state.json")})
 	if err == nil || !strings.Contains(err.Error(), "does not provide TLS") {
 		t.Fatal("TLS mismatch did not stop with actionable error", err)
 	}
 }
 
 func TestTLSMissingAndValidCADiagnostics(t *testing.T) {
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(403)
-		fmt.Fprint(w, `{"error":"registration disabled"}`)
-	}))
+	server := httptest.NewUnstartedServer(nil)
+	server.TLS = &tls.Config{NextProtos: []string{protocol.NativeALPN}}
+	server.Config.TLSNextProto = map[string]func(*http.Server, *tls.Conn, http.Handler){
+		protocol.NativeALPN: func(_ *http.Server, conn *tls.Conn, _ http.Handler) {
+			if _, err := protocol.ReadNativeHello(conn); err == nil {
+				_ = protocol.WriteFrameJSON(conn, protocol.Message{Type: "error", Code: "denied", Error: "registration disabled"})
+			}
+		},
+	}
+	server.StartTLS()
 	defer server.Close()
-	config := Config{Server: server.URL, Name: "node", State: filepath.Join(t.TempDir(), "state.json")}
+	config := Config{Server: "tls://" + server.Listener.Addr().String(), Name: "node", State: filepath.Join(t.TempDir(), "state.json")}
 	err := Run(context.Background(), config)
 	var verification *tls.CertificateVerificationError
 	if !errors.As(err, &verification) || !strings.Contains(err.Error(), "requires --ca") {

@@ -9,7 +9,9 @@
     Moon,
     Languages,
     LogOut,
+    Settings,
   } from '@lucide/svelte';
+  import SettingsDialog from './settings/SettingsDialog.svelte';
   import {
     preferences,
     t,
@@ -18,10 +20,21 @@
   } from '@/shared/settings.svelte';
   let { loggedIn, onlogout }: { loggedIn: boolean; onlogout: () => void } =
     $props();
+  let settingsOpen = $state(false);
+  let trigger = $state<HTMLButtonElement | null>(null);
+
+  function closeSettings() {
+    settingsOpen = false;
+    focusTrigger();
+  }
+  function focusTrigger() {
+    requestAnimationFrame(() => trigger?.focus());
+  }
 </script>
 
 <DropdownMenu.Root>
   <DropdownMenu.Trigger
+    bind:ref={trigger}
     class="icon-button workspace-menu"
     aria-label={t('settings')}
     title={t('settings')}
@@ -29,7 +42,23 @@
     <Menu size={16} />
   </DropdownMenu.Trigger>
   <DropdownMenu.Portal>
-    <DropdownMenu.Content class="menu" sideOffset={10} align="end">
+    <DropdownMenu.Content
+      class="menu"
+      sideOffset={10}
+      align="end"
+      onCloseAutoFocus={(event) => {
+        if (settingsOpen) event.preventDefault();
+      }}
+    >
+      {#if loggedIn}
+        <DropdownMenu.Item
+          class="menu-item"
+          onSelect={() => (settingsOpen = true)}
+        >
+          <Settings size={15} />{t('settings')}
+        </DropdownMenu.Item>
+        <DropdownMenu.Separator class="menu-separator" />
+      {/if}
       <DropdownMenu.Sub>
         <DropdownMenu.SubTrigger class="menu-item">
           <Sun size={15} />{t('theme')}<ChevronRight
@@ -96,3 +125,7 @@
     </DropdownMenu.Content>
   </DropdownMenu.Portal>
 </DropdownMenu.Root>
+
+{#if settingsOpen && loggedIn}
+  <SettingsDialog onclose={closeSettings} onfocusreturn={focusTrigger} />
+{/if}

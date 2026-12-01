@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { Popover } from 'bits-ui';
   import { CircleX, Search } from '@lucide/svelte';
   import { t } from '@/shared/settings.svelte';
@@ -17,6 +18,12 @@
   } = $props();
   let open = $state(false);
   let input = $state<HTMLInputElement>();
+  export async function search() {
+    open = true;
+    await tick();
+    input?.focus();
+    input?.select();
+  }
 </script>
 
 <Popover.Root bind:open>

@@ -3,9 +3,6 @@ package server_test
 import (
 	"context"
 	"encoding/json"
-	"encoding/pem"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"probex/internal/agent"
@@ -19,30 +16,33 @@ func TestEnrollmentTLSAndSavedIdentity(t *testing.T) {
 	f := newFixture(t, false)
 	f.http.Close()
 	f.app.Close()
-	var app *server.Server
-	tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { app.Handler().ServeHTTP(w, r) }))
-	t.Cleanup(tlsServer.Close)
-	ca := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tlsServer.Certificate().Raw}))
-	var err error
-	app, err = server.New(f.store, server.Config{AdminToken: f.admin, Port: 17892, CA: ca})
+	config, caFile := testTLS(t)
+	caBytes, err := os.ReadFile(caFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca := string(caBytes)
+	app, err := server.New(f.store, server.Config{Password: f.admin, Port: 17892, CA: ca})
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.app = app
-	f.http = httptest.NewServer(app.Handler())
+	f.http = startEndpoint(t, app, "127.0.0.1:0", nil)
+	tlsServer := startEndpoint(t, app, "127.0.0.1:0", config)
+	t.Cleanup(tlsServer.Close)
 	var created struct {
 		Node protocol.Node `json:"node"`
 		Key  string        `json:"key"`
 	}
-	f.request("POST", "/api/nodes", map[string]string{"name": "joined-node"}, 201, &created)
+	f.rpc("nodes.add", "", "", map[string]string{"name": "joined-node"}, 200, &created)
 	join, err := protocol.DecodeEnrollment(created.Key)
 	if err != nil || join.Name != "joined-node" || join.CA != ca || join.Port != 17892 {
 		t.Fatal("bad join metadata", err)
 	}
-	f.request("POST", "/api/nodes", map[string]string{"name": "joined-node"}, 409, nil)
+	f.rpc("nodes.add", "", "", map[string]string{"name": "joined-node"}, 409, nil)
 	// The shared registration entry is closed even when an otherwise valid node identity is provided.
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	err = agent.Run(ctx, agent.Config{Server: f.http.URL, Name: "legacy", State: filepath.Join(t.TempDir(), "legacy.json")})
+	err = agent.Run(ctx, agent.Config{Server: f.http.NativeURL, Name: "legacy", State: filepath.Join(t.TempDir(), "legacy.json")})
 	cancel()
 	if err == nil {
 		t.Fatal("shared registration remained enabled")
@@ -51,7 +51,9 @@ func TestEnrollmentTLSAndSavedIdentity(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		f.cancel = cancel
 		f.done = make(chan error, 1)
-		go func() { f.done <- agent.Run(ctx, agent.Config{Server: tlsServer.URL, JoinKey: key, State: f.state}) }()
+		go func() {
+			f.done <- agent.Run(ctx, agent.Config{Server: tlsServer.NativeURL, JoinKey: key, State: f.state})
+		}()
 	}
 	start(created.Key)
 	node := f.node()
@@ -88,10 +90,10 @@ func TestEnrollmentTLSAndSavedIdentity(t *testing.T) {
 	if result.ExitCode == nil || *result.ExitCode != 7 {
 		t.Fatal("joined node could not execute")
 	}
-	f.request("POST", "/api/nodes/"+node.ID+"/enrollment", map[string]string{}, 409, nil)
+	f.rpc("nodes.enroll", node.ID, "", map[string]string{}, 409, nil)
 	f.stopAgent()
 	ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
-	err = agent.Run(ctx, agent.Config{Server: tlsServer.URL, JoinKey: created.Key, State: filepath.Join(t.TempDir(), "stolen.json")})
+	err = agent.Run(ctx, agent.Config{Server: tlsServer.NativeURL, JoinKey: created.Key, State: filepath.Join(t.TempDir(), "stolen.json")})
 	cancel()
 	if err == nil {
 		t.Fatal("consumed join key bound a second identity")

@@ -2,54 +2,47 @@ package server
 
 import (
 	"fmt"
-	"net/http"
 	"probex/internal/protocol"
 	"strings"
 	"time"
 )
 
-func (s *Server) execute(w http.ResponseWriter, r *http.Request, nodeID string) {
-	var body struct {
-		Command        string `json:"command"`
-		TimeoutSeconds int    `json:"timeout_seconds"`
-	}
-	if !decode(w, r, &body) {
-		return
-	}
+type commandInput struct {
+	Command        string `json:"command"`
+	TimeoutSeconds int    `json:"timeout_seconds"`
+}
+
+func (s *Server) startCommand(nodeID string, body commandInput) (protocol.Command, error) {
 	if body.TimeoutSeconds == 0 {
-		body.TimeoutSeconds = 60
+		body.TimeoutSeconds = s.settings.current().Server.CommandTimeout
 	}
-	if strings.TrimSpace(body.Command) == "" || len(body.Command) > 16<<10 || body.TimeoutSeconds < 1 || body.TimeoutSeconds > 3600 {
-		problem(w, 400, "command or timeout outside limits")
-		return
+	if strings.TrimSpace(body.Command) == "" || len(body.Command) > 16<<10 || body.TimeoutSeconds < 1 || body.TimeoutSeconds > protocol.MaxCommandTimeout {
+		return protocol.Command{}, operationError(400, "invalid_command", "command or timeout outside limits")
 	}
 	c := protocol.Command{ID: protocol.RandomID(), NodeID: nodeID, Command: body.Command, TimeoutSeconds: body.TimeoutSeconds, Status: "queued", Stdout: []byte{}, Stderr: []byte{}, CreatedAt: time.Now().UTC()}
 	s.mu.Lock()
 	p := s.peers[nodeID]
 	if p == nil || p.command != "" {
 		s.mu.Unlock()
-		problem(w, 409, "node offline or command busy")
-		return
+		return protocol.Command{}, operationError(409, "node_busy", "node offline or command busy")
 	}
 	if err := s.store.insertCommand(c); err != nil {
 		s.mu.Unlock()
-		s.databaseError(w, err)
-		return
+		return protocol.Command{}, err
 	}
 	p.command = c.ID
 	s.mu.Unlock()
 	s.publishUpdate("commands", nodeID, c.ID)
-	if err := send(p.ctx, p.conn, protocol.Message{Type: "exec", ID: c.ID, Command: c.Command, TimeoutSeconds: c.TimeoutSeconds}); err != nil {
+	if err := p.send(p.ctx, protocol.Message{Type: "exec", ID: c.ID, Command: c.Command, TimeoutSeconds: c.TimeoutSeconds}); err != nil {
 		if saved := s.unknown(c.ID, "delivery result unknown"); saved != nil {
-			s.databaseError(w, saved)
-			return
+			return protocol.Command{}, saved
 		}
-		p.conn.CloseNow()
-		problem(w, 409, "delivery result unknown; do not automatically repeat")
-		return
+		p.conn.Close()
+		return protocol.Command{}, operationError(409, "delivery_unknown", "delivery result unknown; do not automatically repeat")
 	}
-	writeJSON(w, 202, c)
+	return c, nil
 }
+
 func (s *Server) commandMessage(p *peer, m protocol.Message) error {
 	if m.Type == "term_started" || m.Type == "term_exit" {
 		return s.terminalMessage(p, m)

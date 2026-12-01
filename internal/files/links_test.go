@@ -77,10 +77,9 @@ func TestServiceLinksResolveAndEdit(t *testing.T) {
 	serviceRequest(t, s, "PUT", "/links", "owner", map[string]any{"path": renamed, "target": target, "hard": true}, nil, 200, nil).Body.Close()
 	serviceRequest(t, s, "PUT", "/links", "owner", map[string]any{"path": renamed, "target": other}, nil, 200, nil).Body.Close()
 	serviceRequest(t, s, "POST", "/links", "owner", map[string]any{"path": hard, "target": target, "hard": true}, nil, 201, nil).Body.Close()
-	var listing Listing
-	serviceRequest(t, s, "GET", "/files?path="+url.QueryEscape(dir), "owner", nil, nil, 200, &listing).Body.Close()
-	kinds := make(map[string]string, len(listing.Entries))
-	for _, entry := range listing.Entries {
+	_, listed := testDirectory(t, s, Request{Op: "list", Path: dir})
+	kinds := make(map[string]string, len(listed))
+	for _, entry := range listed {
 		kinds[entry.Path] = entry.LinkKind
 	}
 	hardKind := "hard"

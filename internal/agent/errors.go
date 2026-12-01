@@ -3,19 +3,13 @@ package agent
 import (
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
-	"net/http"
-	"strings"
+	"probex/internal/protocol"
 )
 
 func connectionError(err error, customCA bool) error {
-	if errors.Is(err, http.ErrSchemeMismatch) {
-		return fmt.Errorf("server endpoint does not provide TLS; check the port and use ws:// for a plaintext endpoint: %w", err)
-	}
 	var unknown x509.UnknownAuthorityError
 	if errors.As(err, &unknown) {
 		if customCA {
@@ -37,7 +31,7 @@ func connectionError(err error, customCA bool) error {
 	}
 	var record tls.RecordHeaderError
 	if errors.As(err, &record) {
-		return fmt.Errorf("TLS handshake failed: check that --server uses wss:// for a TLS endpoint and the correct port: %w", err)
+		return fmt.Errorf("server endpoint does not provide TLS: check the port and use tcp:// for a plaintext endpoint: %w", err)
 	}
 	var dns *net.DNSError
 	if errors.As(err, &dns) {
@@ -54,31 +48,15 @@ func connectionError(err error, customCA bool) error {
 	return err
 }
 
-func rejectedResponse(response *http.Response) error {
-	if response.StatusCode >= 300 && response.StatusCode < 400 {
-		return &permanentError{fmt.Errorf("server HTTP %d: redirect refused; configure --server with the final endpoint", response.StatusCode)}
+func nativeFailure(reply protocol.Message) error {
+	err := errors.New(registrationHint(reply.Error))
+	if reply.Code == "internal" || reply.Code == "unavailable" {
+		return err
 	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, 4096))
-	if err != nil {
-		return fmt.Errorf("server HTTP %d: read error response: %w", response.StatusCode, err)
-	}
-	if strings.Contains(string(data), "Client sent an HTTP request to an HTTPS server") {
-		return &permanentError{fmt.Errorf("server requires TLS: change --server to wss:// and provide --ca if using a private CA")}
-	}
-	var reply struct {
-		Error     string `json:"error"`
-		Admission string `json:"admission"`
-	}
-	if err := json.Unmarshal(data, &reply); err != nil {
-		return responseFailure(response.StatusCode, fmt.Sprintf("unexpected server response; check the server URL and reverse proxy: %v", err))
-	}
-	if reply.Error == "" && (reply.Admission == "rejected" || reply.Admission == "deleted") {
-		reply.Error = "registration " + reply.Admission + "; use --rejoin or a new join key to request admission again"
-	}
-	return responseFailure(response.StatusCode, reply.Error)
+	return &permanentError{err}
 }
 
-func responseFailure(status int, message string) error {
+func registrationHint(message string) string {
 	switch message {
 	case "registration disabled":
 		message += "; the server does not allow self-registration; request a join key from the administrator"
@@ -93,9 +71,5 @@ func responseFailure(status int, message string) error {
 	case "":
 		message = "request rejected; check the server URL, registration policy and credentials"
 	}
-	err := fmt.Errorf("server HTTP %d: %s", status, message)
-	if status >= 400 && status < 500 && status != http.StatusTooManyRequests {
-		return &permanentError{err}
-	}
-	return err
+	return message
 }

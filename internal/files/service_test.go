@@ -6,11 +6,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"probex/internal/protocol"
 	"runtime"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -25,46 +29,180 @@ func TestServiceInitialUserDirectory(t *testing.T) {
 	}
 	t.Setenv(variable, home)
 	s := newService(t)
-	var list Listing
-	serviceRequest(t, s, "GET", "/files?initial=true&hidden=true", "owner", nil, nil, 200, &list)
-	if list.Path != home {
-		t.Fatalf("initial directory=%q, want %q", list.Path, home)
+	path, _ := testDirectory(t, s, Request{Op: "list", Initial: true})
+	if path != home {
+		t.Fatalf("initial directory=%q, want %q", path, home)
 	}
 	explicit := t.TempDir()
-	serviceRequest(t, s, "GET", "/files?initial=true&path="+url.QueryEscape(explicit), "owner", nil, nil, 200, &list)
-	if list.Path != explicit {
-		t.Fatalf("explicit directory=%q, want %q", list.Path, explicit)
+	path, _ = testDirectory(t, s, Request{Op: "list", Initial: true, Path: explicit})
+	if path != explicit {
+		t.Fatalf("explicit directory=%q, want %q", path, explicit)
 	}
+}
+
+func fixtureRequest(method, route, owner string, headers http.Header, body io.Reader, length int64) (Request, error) {
+	q := Request{Owner: owner}
+	target, err := url.ParseRequestURI("/" + strings.TrimPrefix(route, "/"))
+	if err != nil {
+		return q, failure("invalid_request", "invalid file route")
+	}
+	query := target.Query()
+	q.Path = query.Get("path")
+	resource := strings.TrimPrefix(target.Path, "/")
+	switch {
+	case resource == "uploads" && method == "POST":
+		q.Op, q.Upload = "upload.begin", new(UploadRequest)
+		return q, decodeArguments(body, q.Upload)
+	case strings.HasPrefix(resource, "owners/") && method == "DELETE":
+		q.Op = "owner.cancel"
+		if owner == "" || owner != strings.TrimPrefix(resource, "owners/") {
+			return q, failure("unauthorized", "file owner mismatch")
+		}
+	case strings.HasPrefix(resource, "uploads/"):
+		var action string
+		q.ID, action, _ = strings.Cut(strings.TrimPrefix(resource, "uploads/"), "/")
+		switch {
+		case method == "PATCH" && action == "":
+			q.Op, q.Length = "upload.write", length
+			q.Offset, err = strconv.ParseInt(headers.Get("Upload-Offset"), 10, 64)
+			if err != nil {
+				return q, failure("offset_conflict", "invalid upload offset")
+			}
+			if length < 0 || length > UploadChunk {
+				return q, failure("invalid_request", "invalid upload chunk length")
+			}
+		case method == "HEAD" && action == "":
+			q.Op = "upload.status"
+		case method == "DELETE" && action == "":
+			q.Op = "upload.cancel"
+		case method == "POST" && action == "commit":
+			q.Op = "upload.commit"
+		}
+	case method == "GET" && resource == "files":
+		q.Op, q.Initial = "list", query.Get("initial") == "true"
+	case method == "GET" && (resource == "stat" || resource == "resolve"):
+		q.Op = resource
+	case method == "GET" && resource == "file":
+		q.Op = "read"
+	case method == "HEAD" && resource == "file":
+		q.Op = "read.info"
+	case method == "DELETE" && resource == "file":
+		q.Op, q.Recursive = "remove", query.Get("recursive") == "true"
+	case method == "GET" && resource == "links":
+		q.Op = "link.get"
+	default:
+		switch method + " " + resource {
+		case "POST directories":
+			q.Op = "mkdir"
+		case "POST files":
+			q.Op = "create"
+		case "POST files/rename":
+			q.Op = "rename"
+		case "POST files/copy":
+			q.Op = "copy"
+		case "POST links":
+			q.Op = "link.create"
+		case "PUT links":
+			q.Op = "link.edit"
+		}
+		if q.Op != "" {
+			var args struct {
+				Path        string `json:"path"`
+				Destination string `json:"destination"`
+				Target      string `json:"target"`
+				Hard        bool   `json:"hard"`
+			}
+			if err := decodeArguments(body, &args); err != nil {
+				return q, err
+			}
+			q.Path, q.Destination, q.Target, q.Hard = args.Path, args.Destination, args.Target, args.Hard
+		}
+	}
+	if q.Op == "" {
+		return q, failure("invalid_operation", "unsupported file operation")
+	}
+	return q, nil
+}
+
+func decodeArguments(body io.Reader, args any) error {
+	if body == nil {
+		return failure("invalid_request", "missing file arguments")
+	}
+	d := json.NewDecoder(io.LimitReader(body, 64<<10))
+	d.DisallowUnknownFields()
+	if err := d.Decode(args); err != nil {
+		return failure("invalid_request", err.Error())
+	}
+	return nil
 }
 
 func serviceRequest(t *testing.T, s *Service, method, path, owner string, body any, headers http.Header, want int, result any) *http.Response {
 	t.Helper()
-	var reader io.Reader
+	var encoded []byte
 	switch value := body.(type) {
 	case []byte:
-		reader = bytes.NewReader(value)
+		encoded = value
 	case nil:
 	default:
-		data, err := json.Marshal(value)
+		var err error
+		encoded, err = json.Marshal(body)
 		if err != nil {
 			t.Fatal(err)
 		}
-		reader = bytes.NewReader(data)
 	}
-	req, err := http.NewRequest(method, "http://"+s.Address+path, reader)
+	request, err := fixtureRequest(method, path, owner, headers, bytes.NewReader(encoded), int64(len(encoded)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Header = headers.Clone()
-	if req.Header == nil {
-		req.Header = http.Header{}
+	// The sparse-offset test sends its native read offset directly.
+	if raw := headers.Get("Range"); raw != "" {
+		request.Offset, err = strconv.ParseInt(strings.TrimSuffix(strings.TrimPrefix(raw, "bytes="), "-"), 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
-	req.Header.Set("Authorization", "Bearer "+s.Key)
-	req.Header.Set("X-Probex-File-Owner", owner)
-	response, err := http.DefaultClient.Do(req)
+	c, node := net.Pipe()
+	defer c.Close()
+	done := make(chan error, 1)
+	go func() {
+		defer node.Close()
+		done <- s.Serve(t.Context(), node)
+	}()
+	if err := protocol.WriteFrameJSON(c, request); err != nil {
+		t.Fatal(err)
+	}
+	if request.Op == "upload.write" {
+		if _, err := c.Write(encoded); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var reply Reply
+	if err := protocol.ReadFrameJSON(c, &reply); err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(c)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	response := &http.Response{Header: http.Header{}, StatusCode: 200}
+	switch request.Op {
+	case "create", "mkdir", "copy", "link.create", "upload.begin":
+		response.StatusCode = 201
+	}
+	if request.Op == "read" && request.Offset > 0 {
+		response.StatusCode = 206
+	}
+	if reply.Failure != nil {
+		response.StatusCode = reply.Failure.HTTPStatus()
+		data, _ = json.Marshal(reply.Failure)
+	} else if u := reply.Upload; u != nil {
+		response.Header.Set("Upload-Offset", strconv.FormatInt(u.Offset, 10))
+		data, _ = json.Marshal(u)
+	}
+	response.Body = io.NopCloser(bytes.NewReader(data))
 	if response.StatusCode != want {
 		b, _ := io.ReadAll(response.Body)
 		response.Body.Close()
@@ -80,10 +218,7 @@ func serviceRequest(t *testing.T, s *Service, method, path, owner string, body a
 }
 func newService(t *testing.T) *Service {
 	t.Helper()
-	s, err := New()
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := New()
 	t.Cleanup(func() {
 		if err := s.Close(); err != nil {
 			t.Error(err)
@@ -97,14 +232,6 @@ func TestServiceAuthOwnerCancellationAndConflicts(t *testing.T) {
 	dest := filepath.Join(dir, "old.txt")
 	if err := os.WriteFile(dest, []byte("original"), 0600); err != nil {
 		t.Fatal(err)
-	}
-	response, err := http.Get("http://" + s.Address + "/files")
-	if err != nil {
-		t.Fatal(err)
-	}
-	response.Body.Close()
-	if response.StatusCode != 403 {
-		t.Fatal("public file service accepted request")
 	}
 	serviceRequest(t, s, "DELETE", "/file?recursive=true", "owner", nil, nil, 400, nil).Body.Close()
 	serviceRequest(t, s, "POST", "/uploads", "owner", UploadRequest{Path: dest, Size: 3}, nil, 409, nil).Body.Close()

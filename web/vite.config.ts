@@ -5,6 +5,7 @@ import { svelte } from '@sveltejs/vite-plugin-svelte';
 import tailwindcss from '@tailwindcss/vite';
 
 export default defineConfig(async ({ command, mode }) => ({
+  cacheDir: mode === 'mock' ? 'node_modules/.vite-mock' : 'node_modules/.vite',
   resolve: { alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) } },
   plugins: [
     svelte(),
@@ -31,6 +32,7 @@ export default defineConfig(async ({ command, mode }) => ({
       '@codemirror/search',
       '@codemirror/language',
       '@codemirror/language-data',
+      '@lezer/highlight',
       'pdfjs-dist',
     ],
   },
@@ -56,7 +58,9 @@ export default defineConfig(async ({ command, mode }) => ({
       mode === 'mock'
         ? undefined
         : {
-            '/api': { target: 'http://127.0.0.1:17891', ws: true },
+            '/api': { target: 'http://127.0.0.1:17891' },
+            '/ws': { target: 'http://127.0.0.1:17891', ws: true },
+            '/healthz': { target: 'http://127.0.0.1:17891' },
           },
   },
 }));

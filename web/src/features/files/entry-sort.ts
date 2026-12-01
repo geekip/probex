@@ -34,8 +34,10 @@ export function compareFileEntries(
   b: FileEntry,
   field: string,
   order: 'asc' | 'desc',
+  directoriesFirst = true,
 ) {
-  if (isDirectory(a) !== isDirectory(b)) return isDirectory(a) ? -1 : 1;
+  if (directoriesFirst && isDirectory(a) !== isDirectory(b))
+    return isDirectory(a) ? -1 : 1;
   const difference =
     compare(sortValue(a, field), sortValue(b, field)) ||
     compare(a.name.toLowerCase(), b.name.toLowerCase()) ||

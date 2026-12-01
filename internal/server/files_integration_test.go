@@ -1,22 +1,21 @@
 package server_test
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"probex/internal/agent"
 	"probex/internal/files"
 	"probex/internal/protocol"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,84 +24,253 @@ import (
 )
 
 type ownerConnection struct {
-	id   string
-	conn *websocket.Conn
+	id        string
+	conn      *websocket.Conn
+	headers   http.Header
+	replies   sync.Map // request ID to chan ownerFrame
+	updates   chan json.RawMessage
+	transfers chan json.RawMessage
+	done      chan struct{}
 }
 
-func openFileOwner(t *testing.T, f *fixture) ownerConnection {
-	return openFileOwnerHeaders(t, f, http.Header{"Authorization": []string{"Bearer " + f.admin}})
+type ownerFrame struct {
+	Type   string          `json:"type"`
+	ID     string          `json:"id"`
+	Topic  string          `json:"topic"`
+	Result json.RawMessage `json:"result"`
+	Data   []byte          `json:"data"`
+	Error  *struct {
+		Status  int    `json:"status"`
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
 }
-func openFileOwnerHeaders(t *testing.T, f *fixture, headers http.Header) ownerConnection {
+
+func (f *fixture) browserHeaders(t *testing.T) http.Header {
+	t.Helper()
+	f.http.cookieOnce.Do(func() { f.http.cookie = freshLogin(t, f) })
+	return f.http.cookie.Clone()
+}
+
+func openFileOwner(t *testing.T, f *fixture) *ownerConnection {
+	t.Helper()
+	return openFileOwnerHeaders(t, f, f.browserHeaders(t))
+}
+func openFileOwnerHeaders(t *testing.T, f *fixture, headers http.Header) *ownerConnection {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	c, _, err := websocket.Dial(ctx, strings.Replace(f.http.URL, "http", "ws", 1)+"/api/file-sessions", &websocket.DialOptions{HTTPHeader: headers})
+	headers = headers.Clone()
+	headers.Set("Origin", f.http.URL)
+	c, _, err := websocket.Dial(ctx, strings.Replace(f.http.URL, "http", "ws", 1)+"/ws/manage", &websocket.DialOptions{HTTPHeader: headers})
 	if err != nil {
 		cancel()
 		t.Fatal(err)
 	}
-	var event struct {
-		ID   string `json:"id"`
-		Type string `json:"type"`
-	}
-	if err := wsjson.Read(ctx, c, &event); err != nil || event.Type != "session" {
+	c.SetReadLimit(protocol.MaxMessage)
+	var event ownerFrame
+	if err = wsjson.Read(ctx, c, &event); err != nil || event.Type != "session" || event.ID == "" {
 		cancel()
 		c.CloseNow()
 		t.Fatal(event, err)
 	}
-	done := make(chan struct{})
+	o := &ownerConnection{id: event.ID, conn: c, headers: headers, updates: make(chan json.RawMessage, 128), transfers: make(chan json.RawMessage, 128), done: make(chan struct{})}
 	go func() {
-		defer close(done)
+		defer close(o.done)
 		for {
-			var event any
-			if wsjson.Read(ctx, c, &event) != nil {
+			_, data, err := c.Read(ctx)
+			if err != nil {
 				return
+			}
+			var frame ownerFrame
+			if err = json.Unmarshal(data, &frame); err != nil {
+				t.Errorf("invalid management frame: %v", err)
+				return
+			}
+			if frame.Type == "part" || frame.Type == "response" {
+				ch, ok := o.replies.Load(frame.ID)
+				if !ok {
+					t.Errorf("unknown management reply %q", frame.ID)
+					return
+				}
+				select {
+				case ch.(chan ownerFrame) <- frame:
+				case <-ctx.Done():
+					return
+				}
+			} else {
+				ch := o.transfers
+				if frame.Topic != "" {
+					ch = o.updates
+				}
+				select {
+				case ch <- data:
+				case <-ctx.Done():
+					return
+				}
 			}
 		}
 	}()
-	t.Cleanup(func() { cancel(); c.CloseNow(); <-done })
-	return ownerConnection{event.ID, c}
+	t.Cleanup(func() { cancel(); c.CloseNow(); <-o.done })
+	return o
 }
-func fileRequest(t *testing.T, f *fixture, method, path, owner string, body io.Reader, headers http.Header, want int) *http.Response {
+
+func (o *ownerConnection) rpc(t *testing.T, method, node, target string, params any, want int, result any) {
 	t.Helper()
-	req, err := http.NewRequest(method, f.http.URL+path, body)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	id := protocol.RandomID()
+	frames := make(chan ownerFrame, 1)
+	o.replies.Store(id, frames)
+	defer o.replies.Delete(id)
+	if err := wsjson.Write(ctx, o.conn, map[string]any{"id": id, "type": "request", "method": method, "node": node, "target": target, "params": params}); err != nil {
+		t.Fatal(err)
+	}
+	var parts []byte
+	for {
+		select {
+		case response := <-frames:
+			if response.Type == "part" {
+				parts = append(parts, response.Data...)
+				continue
+			}
+			status := 200
+			if response.Error != nil {
+				status = response.Error.Status
+			}
+			if status != want {
+				t.Fatalf("%s status=%d want=%d error=%+v", method, status, want, response.Error)
+			}
+			if target, ok := result.(*map[string]string); ok && response.Error != nil {
+				*target = map[string]string{"code": response.Error.Code, "error": response.Error.Message}
+			}
+			if result != nil && response.Error == nil {
+				if len(parts) == 0 {
+					parts = response.Result
+				}
+				if err := json.Unmarshal(parts, result); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return
+		case <-o.done:
+			t.Fatalf("management connection closed during %s", method)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+}
+
+type fileBrowser struct {
+	f           *fixture
+	node, owner string
+	*ownerConnection
+}
+
+func newFileBrowser(t *testing.T, f *fixture, node string) *fileBrowser {
+	t.Helper()
+	headers := freshLogin(t, f)
+	o := openFileOwnerHeaders(t, f, headers)
+	return &fileBrowser{f: f, node: node, owner: o.id, ownerConnection: o}
+}
+func freshLogin(t *testing.T, f *fixture) http.Header {
+	t.Helper()
+	req, err := http.NewRequest("POST", f.http.URL+"/api/login", strings.NewReader(fmt.Sprintf(`{"password":%q}`, f.admin)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Header = headers.Clone()
-	if req.Header == nil {
-		req.Header = http.Header{}
-	}
-	req.Header.Set("Authorization", "Bearer "+f.admin)
-	if owner != "" {
-		req.Header.Set("X-Probex-File-Session", owner)
-	}
-	client := &http.Client{Timeout: 10 * time.Second}
-	response, err := client.Do(req)
+	req.Header.Set("Origin", f.http.URL)
+	req.Header.Set("Content-Type", "application/json")
+	login, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if response.StatusCode != want {
-		data, _ := io.ReadAll(response.Body)
-		response.Body.Close()
-		t.Fatalf("%s %s status=%d want=%d body=%s", method, path, response.StatusCode, want, data)
+	defer login.Body.Close()
+	if login.StatusCode != 200 || len(login.Cookies()) != 1 {
+		t.Fatal("login failed", login.Status)
 	}
-	return response
+	c := login.Cookies()[0]
+	return http.Header{"Cookie": {c.Name + "=" + c.Value}, "Origin": {f.http.URL}}
 }
-func jsonFileRequest(t *testing.T, f *fixture, method, path, owner string, body any, want int, result any) {
+func (b *fileBrowser) socket(ctx context.Context) (*websocket.Conn, *http.Response, error) {
+	return websocket.Dial(ctx, strings.Replace(b.f.http.URL, "http", "ws", 1)+"/ws/files?file_session="+b.owner, &websocket.DialOptions{HTTPHeader: b.headers})
+}
+func (b *fileBrowser) open(t *testing.T, q files.Request) *websocket.Conn {
 	t.Helper()
-	var reader io.Reader
-	if body != nil {
-		data, err := json.Marshal(body)
+	c, _, err := b.socket(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wsjson.Write(t.Context(), c, map[string]any{"node": b.node, "request": q}); err != nil {
+		c.CloseNow()
+		t.Fatal(err)
+	}
+	return c
+}
+
+type fileStreamEvent struct {
+	Type, Code, Error string
+	Reply             files.Reply
+	Status            int
+}
+
+func (b *fileBrowser) exchange(t *testing.T, q files.Request, data string, want int) (files.Reply, string, string) {
+	t.Helper()
+	q.Length = int64(len(data))
+	c := b.open(t, q)
+	defer c.CloseNow()
+	for len(data) > 0 {
+		n := min(len(data), 32<<10)
+		if err := c.Write(t.Context(), websocket.MessageBinary, []byte(data[:n])); err != nil {
+			t.Fatal(err)
+		}
+		var ack fileStreamEvent
+		if err := wsjson.Read(t.Context(), c, &ack); err != nil || ack.Type != "ack" {
+			t.Fatal("upload ack", ack, err)
+		}
+		data = data[n:]
+	}
+	var output strings.Builder
+	started := false
+	for {
+		kind, bytes, err := c.Read(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
-		reader = bytes.NewReader(data)
-	}
-	response := fileRequest(t, f, method, path, owner, reader, http.Header{"Content-Type": []string{"application/json"}}, want)
-	defer response.Body.Close()
-	if result != nil {
-		if err := json.NewDecoder(response.Body).Decode(result); err != nil {
+		if kind == websocket.MessageBinary {
+			if !started {
+				t.Fatal("received bytes before operation metadata")
+			}
+			output.Write(bytes)
+			if err := c.Write(t.Context(), websocket.MessageText, []byte("ack")); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		var event fileStreamEvent
+		if err := json.Unmarshal(bytes, &event); err != nil {
 			t.Fatal(err)
+		}
+		switch event.Type {
+		case "start":
+			switch q.Op {
+			case "text.read", "text.save", "text.create":
+				if event.Reply.Text == nil {
+					t.Fatal("missing text metadata")
+				}
+			}
+			started = true
+		case "error":
+			if event.Status != want || event.Code == "" || event.Error == "" {
+				t.Fatalf("%s got %d/%s %s; want %d", q.Op, event.Status, event.Code, event.Error, want)
+			}
+			return files.Reply{}, "", event.Code
+		case "done":
+			if !started || want != 200 {
+				t.Fatalf("unexpected file completion: %+v", event)
+			}
+			return event.Reply, output.String(), ""
+		default:
+			t.Fatalf("unexpected file event %q", event.Type)
 		}
 	}
 }
@@ -123,99 +291,120 @@ func noUploadTemps(t *testing.T, dir string) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
-func TestFilesAgentBrowseCRUDRangeAndUploadSHA(t *testing.T) {
+func (b *fileBrowser) upload(t *testing.T, req files.Request, input string, status int) files.Upload {
+	t.Helper()
+	reply, _, failure := b.exchange(t, req, input, status)
+	if failure != "" {
+		return files.Upload{}
+	}
+	if reply.Upload == nil {
+		t.Fatalf("%s missing upload state", req.Op)
+	}
+	return *reply.Upload
+}
+
+func (b *fileBrowser) list(t *testing.T, path string, initial bool) (string, map[string]files.Entry) {
+	t.Helper()
+	reply, data, _ := b.exchange(t, files.Request{Op: "list", Path: path, Initial: initial}, "", 200)
+	entries := map[string]files.Entry{}
+	reader := json.NewDecoder(strings.NewReader(data))
+	for {
+		var entry files.Entry
+		err := reader.Decode(&entry)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, exists := entries[entry.Name]; exists {
+			t.Fatal("duplicate entry", entry.Name)
+		}
+		entries[entry.Name] = entry
+	}
+	return reply.Path, entries
+}
+
+func (b *fileBrowser) denied(t *testing.T, status int) {
+	t.Helper()
+	conn, response, err := b.socket(t.Context())
+	if conn != nil {
+		conn.CloseNow()
+	}
+	if err == nil || response == nil || response.StatusCode != status {
+		t.Fatal("file socket admission", response, err)
+	}
+}
+
+func TestFilesAgentBrowseCRUDAndUploadSHA(t *testing.T) {
 	f := newFixture(t, false)
 	f.startAgent()
-	node := f.node()
-	owner := openFileOwner(t, f)
-	base := "/api/nodes/" + node.ID
+	b := newFileBrowser(t, f, f.node().ID)
 	dir := t.TempDir()
 	for i := 0; i < 220; i++ {
 		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("entry-%03d", i)), nil, 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	os.WriteFile(filepath.Join(dir, ".hidden"), nil, 0600)
-	os.Mkdir(filepath.Join(dir, "folder"), 0700)
-	os.WriteFile(filepath.Join(dir, "z-last"), []byte("tail"), 0600)
-	var list files.Listing
-	jsonFileRequest(t, f, "GET", base+"/files?path="+url.QueryEscape(dir)+"&limit=10&fields=size,mtime,mode,owner,group", "", nil, 200, &list)
-	if len(list.Entries) != 10 || list.Files != 221 || list.Directories != 1 || list.Next == "" || list.Entries[0].UID == nil || list.Entries[0].Size == nil {
-		t.Fatal(list)
-	}
-	cursor := list.Next
-	jsonFileRequest(t, f, "GET", base+"/files?path="+url.QueryEscape(dir)+"&cursor="+url.QueryEscape(cursor)+"&limit=10", "", nil, 200, &list)
-	if len(list.Entries) != 10 || list.Entries[0].Name <= cursor || list.Files != 221 {
-		t.Fatal(list)
-	}
-	jsonFileRequest(t, f, "GET", base+"/files?path="+url.QueryEscape(dir)+"&query=z-last", "", nil, 200, &list)
-	if len(list.Entries) != 1 || list.Files != 1 || list.Entries[0].Name != "z-last" {
-		t.Fatal("search ignored unloaded names", list)
-	}
-	jsonFileRequest(t, f, "GET", base+"/files?path="+url.QueryEscape(dir)+"&hidden=true", "", nil, 200, &list)
-	if list.Files != 222 {
-		t.Fatal(list)
-	}
-	newPath := filepath.Join(dir, "new.txt")
-	jsonFileRequest(t, f, "POST", base+"/files", "", map[string]string{"path": newPath}, 201, nil)
-	jsonFileRequest(t, f, "POST", base+"/files", "", map[string]string{"path": newPath}, 409, nil)
-	jsonFileRequest(t, f, "POST", base+"/files/rename", "", map[string]string{"path": newPath, "destination": filepath.Join(dir, "renamed.txt")}, 200, nil)
-	newPath = filepath.Join(dir, "renamed.txt")
-	payload := bytes.Repeat([]byte("abc\x00\xff"), 2<<20)
-	var upload files.Upload
-	jsonFileRequest(t, f, "POST", base+"/uploads", owner.id, files.UploadRequest{Path: newPath, Size: int64(len(payload)), Overwrite: false}, 409, nil)
-	jsonFileRequest(t, f, "POST", base+"/uploads", owner.id, files.UploadRequest{Path: newPath, Size: int64(len(payload)), Overwrite: true}, 201, &upload)
-	endpoint := "/api/uploads/" + upload.ID
-	// Early device rejection must still reach the caller during a large request body.
-	rejected := fileRequest(t, f, "PATCH", endpoint, owner.id, bytes.NewReader(payload[:files.UploadChunk]), http.Header{"Upload-Offset": []string{"1"}}, 409)
-	rejected.Body.Close()
-	// A second page cannot access this upload, even under the same administrator.
-	other := openFileOwner(t, f)
-	response := fileRequest(t, f, "HEAD", endpoint, other.id, nil, nil, 404)
-	response.Body.Close()
-	offset := 0
-	for offset < len(payload) {
-		size := min(files.UploadChunk, len(payload)-offset)
-		response := fileRequest(t, f, "PATCH", endpoint, owner.id, bytes.NewReader(payload[offset:offset+size]), http.Header{"Upload-Offset": []string{fmt.Sprint(offset)}}, 200)
-		if err := json.NewDecoder(response.Body).Decode(&upload); err != nil {
-			t.Fatal(err)
-		}
-		response.Body.Close()
-		offset += size
-		if upload.Offset != int64(offset) {
-			t.Fatal(upload)
-		}
-	}
-	response = fileRequest(t, f, "HEAD", endpoint, owner.id, nil, nil, 200)
-	if response.Header.Get("Upload-Offset") != fmt.Sprint(len(payload)) {
-		t.Fatal(response.Header)
-	}
-	response.Body.Close()
-	jsonFileRequest(t, f, "POST", endpoint+"/commit", owner.id, nil, 200, &upload)
-	if upload.State != "completed" {
-		t.Fatal(upload)
-	}
-	response = fileRequest(t, f, "GET", base+"/file?path="+url.QueryEscape(newPath), owner.id, nil, nil, 200)
-	hash := sha256.New()
-	if _, err := io.Copy(hash, response.Body); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, ".hidden"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	response.Body.Close()
+	if err := os.Mkdir(filepath.Join(dir, "folder"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "z-last"), []byte("tail"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path, entries := b.list(t, dir, false)
+	last := entries["z-last"]
+	if path != dir || len(entries) != 223 || entries["folder"].Type != "directory" || entries[".hidden"].Type != "file" || last.UID == nil || last.Size == nil || *last.Size != 4 {
+		t.Fatal("incomplete enumeration", path, len(entries), last)
+	}
+
+	newPath := filepath.Join(dir, "new.txt")
+	create := files.Request{Op: "create", Path: newPath}
+	b.exchange(t, create, "", 200)
+	b.exchange(t, create, "", 409)
+	renamed := filepath.Join(dir, "renamed.txt")
+	b.exchange(t, files.Request{Op: "rename", Path: newPath, Destination: renamed}, "", 200)
+	payload := bytes.Repeat([]byte("abc\x00\xff"), 2<<20)
+	begin := files.Request{Op: "upload.begin", Upload: &files.UploadRequest{Path: renamed, Size: int64(len(payload))}}
+	b.upload(t, begin, "", 409)
+	begin.Upload.Overwrite = true
+	u := b.upload(t, begin, "", 200)
+	// An invalid offset on a multi-megabyte write must preserve the Agent error.
+	b.upload(t, files.Request{Op: "upload.write", ID: u.ID, Offset: 1}, string(payload[:files.UploadChunk]), 409)
+	other := *b
+	o := openFileOwnerHeaders(t, f, b.headers)
+	other.owner, other.ownerConnection = o.id, o
+	other.upload(t, files.Request{Op: "upload.status", ID: u.ID}, "", 403)
+	for offset := 0; offset < len(payload); {
+		end := min(offset+files.UploadChunk, len(payload))
+		u = b.upload(t, files.Request{Op: "upload.write", ID: u.ID, Offset: int64(offset)}, string(payload[offset:end]), 200)
+		if u.Offset != int64(end) {
+			t.Fatal(u)
+		}
+		offset = end
+	}
+	u = b.upload(t, files.Request{Op: "upload.status", ID: u.ID}, "", 200)
+	if u.Offset != int64(len(payload)) {
+		t.Fatal(u)
+	}
+	u = b.upload(t, files.Request{Op: "upload.commit", ID: u.ID}, "", 200)
+	if u.State != "completed" {
+		t.Fatal(u)
+	}
+	grant := newDownload(t, b.ownerConnection, b.node, renamed)
+	hash := sha256.New()
+	blobDownload(t, f, b.ownerConnection, b.node, grant.ID, hash, 200)
 	want := sha256.Sum256(payload)
 	if !bytes.Equal(hash.Sum(nil), want[:]) {
 		t.Fatal("upload/download SHA mismatch")
 	}
-	response = fileRequest(t, f, "GET", base+"/file?path="+url.QueryEscape(newPath), owner.id, nil, http.Header{"Range": []string{"bytes=5-15"}}, 206)
-	data, err := io.ReadAll(response.Body)
-	response.Body.Close()
-	if err != nil || !bytes.Equal(data, payload[5:16]) {
-		t.Fatal(data, err)
-	}
 	noUploadTemps(t, dir)
-	jsonFileRequest(t, f, "DELETE", base+"/file?path="+url.QueryEscape(newPath), "", nil, 200, nil)
-	jsonFileRequest(t, f, "GET", base+"/stat?path="+url.QueryEscape(newPath), "", nil, 404, nil)
+	b.exchange(t, files.Request{Op: "remove", Path: renamed}, "", 200)
+	b.exchange(t, files.Request{Op: "stat", Path: renamed}, "", 404)
 }
-
 func TestFilesAgentInitialUserDirectory(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "用户 home")
 	if err := os.Mkdir(home, 0700); err != nil {
@@ -224,38 +413,31 @@ func TestFilesAgentInitialUserDirectory(t *testing.T) {
 	t.Setenv("HOME", home)
 	f := newFixture(t, false)
 	f.startAgent()
-	node := f.node()
-	owner := openFileOwner(t, f)
-	var list files.Listing
-	jsonFileRequest(t, f, "GET", "/api/nodes/"+node.ID+"/files?initial=true&hidden=true", owner.id, nil, 200, &list)
-	if list.Path != home {
-		t.Fatalf("Agent initial directory=%q, want %q", list.Path, home)
+	b := newFileBrowser(t, f, f.node().ID)
+	path, _ := b.list(t, "", true)
+	if path != home {
+		t.Fatalf("initial directory=%q want=%q", path, home)
 	}
 }
+
 func TestFilesOwnerCloseAndNodeDeleteCancelTemps(t *testing.T) {
 	f := newFixture(t, false)
 	f.startAgent()
-	node := f.node()
-	owner := openFileOwner(t, f)
+	b := newFileBrowser(t, f, f.node().ID)
 	dir := t.TempDir()
 	dest := filepath.Join(dir, "old")
 	if err := os.WriteFile(dest, []byte("old-content"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	base := "/api/nodes/" + node.ID
-	var upload files.Upload
-	jsonFileRequest(t, f, "POST", base+"/uploads", owner.id, files.UploadRequest{Path: dest, Size: 100, Overwrite: true}, 201, &upload)
-	response := fileRequest(t, f, "PATCH", "/api/uploads/"+upload.ID, owner.id, strings.NewReader("new"), http.Header{"Upload-Offset": []string{"0"}}, 200)
-	response.Body.Close()
-	owner.conn.CloseNow()
+	begin := files.Request{Op: "upload.begin", Upload: &files.UploadRequest{Path: dest, Size: 100, Overwrite: true}}
+	u := b.upload(t, begin, "", 200)
+	b.upload(t, files.Request{Op: "upload.write", ID: u.ID}, "new", 200)
+	b.conn.CloseNow()
 	noUploadTemps(t, dir)
-	if b, err := os.ReadFile(dest); err != nil || string(b) != "old-content" {
-		t.Fatal(string(b), err)
-	}
-	jsonFileRequest(t, f, "POST", base+"/uploads", owner.id, files.UploadRequest{Path: dest, Size: 3, Overwrite: true}, 410, nil)
-	next := openFileOwner(t, f)
-	jsonFileRequest(t, f, "POST", base+"/uploads", next.id, files.UploadRequest{Path: dest, Size: 9, Overwrite: true}, 201, &upload)
-	f.request("DELETE", base, nil, 200, nil)
+	b.denied(t, 410)
+	next := newFileBrowser(t, f, b.node)
+	next.upload(t, begin, "", 200)
+	f.rpc("nodes.remove", b.node, "", nil, 200, nil)
 	select {
 	case err := <-f.done:
 		if err == nil || !strings.Contains(err.Error(), "revoked") {
@@ -267,144 +449,109 @@ func TestFilesOwnerCloseAndNodeDeleteCancelTemps(t *testing.T) {
 		t.Fatal("Agent did not exit")
 	}
 	noUploadTemps(t, dir)
-	if b, err := os.ReadFile(dest); err != nil || string(b) != "old-content" {
-		t.Fatal(string(b), err)
+	if data, err := os.ReadFile(dest); err != nil || string(data) != "old-content" {
+		t.Fatal(string(data), err)
 	}
 }
 
 func TestFilesStalledUploadCancellation(t *testing.T) {
 	for _, mode := range []string{"owner", "upload"} {
-		t.Run(mode, func(t *testing.T) { stalledUploadCancellation(t, mode) })
-	}
-}
-func stalledUploadCancellation(t *testing.T, mode string) {
-	f := newFixture(t, false)
-	f.startAgent()
-	node := f.node()
-	owner := openFileOwner(t, f)
-	dir := t.TempDir()
-	var upload files.Upload
-	jsonFileRequest(t, f, "POST", "/api/nodes/"+node.ID+"/uploads", owner.id, files.UploadRequest{Path: filepath.Join(dir, "stalled"), Size: 1 << 20}, 201, &upload)
-	reader, writer := io.Pipe()
-	defer reader.Close()
-	defer writer.Close()
-	req, err := http.NewRequest("PATCH", f.http.URL+"/api/uploads/"+upload.ID, reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.ContentLength = 1 << 20
-	req.Header.Set("Authorization", "Bearer "+f.admin)
-	req.Header.Set("X-Probex-File-Session", owner.id)
-	req.Header.Set("Upload-Offset", "0")
-	result := make(chan error, 1)
-	go func() {
-		resp, err := (&http.Client{Timeout: 8 * time.Second}).Do(req)
-		if resp != nil {
-			resp.Body.Close()
-		}
-		result <- err
-	}()
-	if _, err := writer.Write(bytes.Repeat([]byte("x"), 65536)); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		matches, _ := filepath.Glob(filepath.Join(dir, ".probex-upload-*"))
-		active := false
-		for _, p := range matches {
-			if info, err := os.Stat(p); err == nil && info.Size() > 0 {
-				active = true
+		t.Run(mode, func(t *testing.T) {
+			f := newFixture(t, false)
+			f.startAgent()
+			b := newFileBrowser(t, f, f.node().ID)
+			dir := t.TempDir()
+			u := b.upload(t, files.Request{Op: "upload.begin", Upload: &files.UploadRequest{Path: filepath.Join(dir, "stalled"), Size: 1 << 20}}, "", 200)
+			writer := b.open(t, files.Request{Op: "upload.write", ID: u.ID, Length: u.Size})
+			defer writer.CloseNow()
+			if err := writer.Write(t.Context(), websocket.MessageBinary, bytes.Repeat([]byte("x"), 32<<10)); err != nil {
+				t.Fatal(err)
 			}
-		}
-		if active {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("PATCH did not reach Agent")
-		}
-		time.Sleep(10 * time.Millisecond)
+			var ack fileStreamEvent
+			if err := wsjson.Read(t.Context(), writer, &ack); err != nil || ack.Type != "ack" {
+				t.Fatal(ack, err)
+			}
+			// The upload must actually be writing the temporary file when canceled.
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				paths, err := filepath.Glob(filepath.Join(dir, ".probex-upload-*"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(paths) == 1 {
+					info, err := os.Stat(paths[0])
+					if err != nil {
+						t.Fatal(err)
+					}
+					if info.Size() > 0 {
+						break
+					}
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("initial upload chunk did not reach Agent")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			ctx, stop := context.WithTimeout(t.Context(), 3*time.Second)
+			defer stop()
+			if mode == "owner" {
+				b.conn.CloseNow()
+			} else {
+				cancel := b.open(t, files.Request{Op: "upload.cancel", ID: u.ID})
+				defer cancel.CloseNow()
+				var event fileStreamEvent
+				for _, want := range []string{"start", "done"} {
+					if err := wsjson.Read(ctx, cancel, &event); err != nil || event.Type != want {
+						t.Fatal("cancel blocked by stalled writer", event, err)
+					}
+				}
+			}
+			kind, data, err := writer.Read(ctx)
+			if err == nil {
+				var event fileStreamEvent
+				if kind != websocket.MessageText || json.Unmarshal(data, &event) != nil || event.Type != "error" {
+					t.Fatal("canceled upload returned a result")
+				}
+				_, _, err = writer.Read(ctx)
+			}
+			if err == nil || errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal("stalled writer remained open", err)
+			}
+			noUploadTemps(t, dir)
+		})
 	}
-	if mode == "owner" {
-		owner.conn.CloseNow()
-	} else {
-		jsonFileRequest(t, f, "DELETE", "/api/uploads/"+upload.ID, owner.id, nil, 200, nil)
-	}
-	select {
-	case <-result:
-	case <-time.After(3 * time.Second):
-		t.Fatal("owner close did not interrupt stalled request body")
-	}
-	noUploadTemps(t, dir)
 }
 func TestFilesCookieOwnerIsolationAndLogout(t *testing.T) {
 	f := newFixture(t, false)
 	f.startAgent()
-	node := f.node()
+	b := newFileBrowser(t, f, f.node().ID)
 	dir := t.TempDir()
-	login := func() *http.Cookie {
-		t.Helper()
-		b, _ := json.Marshal(map[string]string{"token": f.admin})
-		resp, err := http.Post(f.http.URL+"/api/login", "application/json", bytes.NewReader(b))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		return resp.Cookies()[0]
-	}
-	first, second := login(), login()
-	owner := openFileOwnerHeaders(t, f, http.Header{"Cookie": []string{first.String()}, "Origin": []string{f.http.URL}})
-	cookieRequest := func(method, path string, cookie *http.Cookie, body io.Reader, want int) *http.Response {
-		t.Helper()
-		req, err := http.NewRequest(method, f.http.URL+path, body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.AddCookie(cookie)
-		req.Header.Set("Origin", f.http.URL)
-		req.Header.Set("X-Probex-File-Session", owner.id)
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if resp.StatusCode != want {
-			data, _ := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			t.Fatal(resp.Status, string(data))
-		}
-		return resp
-	}
-	b, _ := json.Marshal(files.UploadRequest{Path: filepath.Join(dir, "pending"), Size: 100})
-	resp := cookieRequest("POST", "/api/nodes/"+node.ID+"/uploads", first, bytes.NewReader(b), 201)
-	var upload files.Upload
-	if err := json.NewDecoder(resp.Body).Decode(&upload); err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	readOnly, err := http.NewRequest("HEAD", f.http.URL+"/api/uploads/"+upload.ID, nil)
+	u := b.upload(t, files.Request{Op: "upload.begin", Upload: &files.UploadRequest{Path: filepath.Join(dir, "pending"), Size: 100}}, "", 200)
+	b.upload(t, files.Request{Op: "upload.status", ID: u.ID}, "", 200)
+	intruder := newFileBrowser(t, f, b.node)
+	intruder.owner = b.owner
+	intruder.denied(t, 403)
+	req, err := http.NewRequest("POST", f.http.URL+"/api/logout", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	readOnly.AddCookie(first)
-	readOnly.Header.Set("X-Probex-File-Session", owner.id)
-	head, err := http.DefaultClient.Do(readOnly)
+	req.Header = b.headers.Clone()
+	response, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	head.Body.Close()
-	if head.StatusCode != 200 {
-		t.Fatal("same-origin HEAD without Origin rejected", head.Status)
+	response.Body.Close()
+	if response.StatusCode != 200 {
+		t.Fatal(response.Status)
 	}
-	cookieRequest("HEAD", "/api/uploads/"+upload.ID, second, nil, 403).Body.Close()
-	cookieRequest("POST", "/api/logout", first, nil, 200).Body.Close()
 	noUploadTemps(t, dir)
-	cookieRequest("HEAD", "/api/uploads/"+upload.ID, first, nil, 401).Body.Close()
+	b.denied(t, 401)
 }
 
 func TestFilesOwnerCloseInterruptsBlockedDownload(t *testing.T) {
 	f := newFixture(t, false)
 	f.startAgent()
-	node := f.node()
-	owner := openFileOwner(t, f)
+	b := newFileBrowser(t, f, f.node().ID)
 	path := filepath.Join(t.TempDir(), "sparse-download")
 	file, err := os.Create(path)
 	if err != nil {
@@ -415,33 +562,14 @@ func TestFilesOwnerCloseInterruptsBlockedDownload(t *testing.T) {
 		t.Fatal(err)
 	}
 	file.Close()
-	conn, err := net.DialTimeout("tcp", strings.TrimPrefix(f.http.URL, "http://"), time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(5 * time.Second))
-	fmt.Fprintf(conn, "GET /api/nodes/%s/file?path=%s HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer %s\r\nX-Probex-File-Session: %s\r\n\r\n", node.ID, url.QueryEscape(path), f.admin, owner.id)
-	response, err := http.ReadResponse(bufio.NewReader(conn), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode != 200 {
-		t.Fatal(response.Status)
-	}
-	// Leave the large response unread until the owner's cancellation reaches the server.
-	owner.conn.CloseNow()
-	deadline := time.Now().Add(3 * time.Second)
-	n, err := io.Copy(io.Discard, response.Body)
-	if err == nil || n >= size {
-		t.Fatal("download completed after cancellation", n, err)
-	}
-	if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
-		t.Fatal("download stayed open until read deadline", n, err)
-	}
-	if time.Now().After(deadline) {
-		t.Fatal("slow download cancellation", err)
+	grant := newDownload(t, b.ownerConnection, b.node, path)
+	resp := attachment(t, f, b.ownerConnection, "GET", grant.ID, nil, 200)
+	defer resp.Body.Close()
+	b.conn.CloseNow()
+	start := time.Now()
+	n, err := io.Copy(io.Discard, resp.Body)
+	if err == nil || n >= size || time.Since(start) >= 3*time.Second {
+		t.Fatal("blocked download survived owner close", n, err)
 	}
 }
 
@@ -449,11 +577,11 @@ func TestFilesTasksStayBoundToTheirNode(t *testing.T) {
 	f := newFixture(t, false)
 	f.startAgent()
 	first := f.node()
-	owner := openFileOwner(t, f)
+	b := newFileBrowser(t, f, first.ID)
 	var joined struct {
 		Key string `json:"key"`
 	}
-	f.request("POST", "/api/nodes", map[string]string{"name": "file-second"}, 201, &joined)
+	f.rpc("nodes.add", "", "", map[string]string{"name": "file-second"}, 200, &joined)
 	join, err := protocol.DecodeEnrollment(joined.Key)
 	if err != nil {
 		t.Fatal(err)
@@ -461,7 +589,9 @@ func TestFilesTasksStayBoundToTheirNode(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	state := filepath.Join(t.TempDir(), "second.json")
-	go func() { done <- agent.Run(ctx, agent.Config{Server: f.http.URL, JoinKey: joined.Key, State: state}) }()
+	go func() {
+		done <- agent.Run(ctx, agent.Config{Server: f.http.NativeURL, JoinKey: joined.Key, State: state})
+	}()
 	t.Cleanup(func() {
 		cancel()
 		if err := <-done; err != nil {
@@ -471,7 +601,7 @@ func TestFilesTasksStayBoundToTheirNode(t *testing.T) {
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		var nodes []protocol.Node
-		f.request("GET", "/api/nodes", nil, 200, &nodes)
+		f.rpc("nodes.list", "", "", nil, 200, &nodes)
 		online := false
 		for _, n := range nodes {
 			if n.ID == join.NodeID && n.Online {
@@ -487,21 +617,20 @@ func TestFilesTasksStayBoundToTheirNode(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	firstDir, secondDir := t.TempDir(), t.TempDir()
-	var a, b files.Upload
-	jsonFileRequest(t, f, "POST", "/api/nodes/"+first.ID+"/uploads", owner.id, files.UploadRequest{Path: filepath.Join(firstDir, "first"), Size: 3}, 201, &a)
-	jsonFileRequest(t, f, "POST", "/api/nodes/"+join.NodeID+"/uploads", owner.id, files.UploadRequest{Path: filepath.Join(secondDir, "second"), Size: 3}, 201, &b)
-	// Caller-supplied node hints cannot redirect an existing upload's stored node binding.
-	response := fileRequest(t, f, "PATCH", "/api/uploads/"+a.ID+"?node_id="+join.NodeID, owner.id, strings.NewReader("aaa"), http.Header{"Upload-Offset": []string{"0"}, "X-Probex-ID": []string{join.NodeID}}, 200)
-	response.Body.Close()
-	response = fileRequest(t, f, "PATCH", "/api/uploads/"+b.ID, owner.id, strings.NewReader("bbb"), http.Header{"Upload-Offset": []string{"0"}}, 200)
-	response.Body.Close()
+	second := *b
+	second.node = join.NodeID
+	a := b.upload(t, files.Request{Op: "upload.begin", Upload: &files.UploadRequest{Path: filepath.Join(firstDir, "first"), Size: 3}}, "", 200)
+	next := second.upload(t, files.Request{Op: "upload.begin", Upload: &files.UploadRequest{Path: filepath.Join(secondDir, "second"), Size: 3}}, "", 200)
+	// A valid upload ID from another node cannot redirect writes between nodes.
+	second.upload(t, files.Request{Op: "upload.write", ID: a.ID}, "aaa", 404)
+	b.upload(t, files.Request{Op: "upload.write", ID: a.ID}, "aaa", 200)
+	second.upload(t, files.Request{Op: "upload.write", ID: next.ID}, "bbb", 200)
 	f.stopAgent()
 	f.waitOffline(first.ID)
 	noUploadTemps(t, firstDir)
-	response = fileRequest(t, f, "HEAD", "/api/uploads/"+a.ID, owner.id, nil, nil, 410)
-	response.Body.Close()
-	jsonFileRequest(t, f, "POST", "/api/uploads/"+b.ID+"/commit", owner.id, nil, 200, &b)
-	if data, err := os.ReadFile(b.Path); err != nil || string(data) != "bbb" {
+	b.upload(t, files.Request{Op: "upload.status", ID: a.ID}, "", 409)
+	next = second.upload(t, files.Request{Op: "upload.commit", ID: next.ID}, "", 200)
+	if data, err := os.ReadFile(next.Path); err != nil || string(data) != "bbb" {
 		t.Fatal(string(data), err)
 	}
 	noUploadTemps(t, secondDir)
@@ -511,19 +640,15 @@ func TestFilesUploadCreateConflictResponseBody(t *testing.T) {
 	f := newFixture(t, false)
 	f.startAgent()
 	node := f.node()
-	owner := openFileOwner(t, f)
+	b := newFileBrowser(t, f, node.ID)
 	path := filepath.Join(t.TempDir(), "existing")
 	if err := os.WriteFile(path, []byte("old target"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 60; i++ {
-		var result struct {
-			Error string `json:"error"`
-			Code  string `json:"code"`
-		}
-		jsonFileRequest(t, f, "POST", "/api/nodes/"+node.ID+"/uploads", owner.id, files.UploadRequest{Path: path, Size: 3}, 409, &result)
-		if result.Code != "exists" || result.Error == "" {
-			t.Fatalf("response %d: %+v", i, result)
+		_, _, code := b.exchange(t, files.Request{Op: "upload.begin", Upload: &files.UploadRequest{Path: path, Size: 3}}, "", 409)
+		if code != "exists" {
+			t.Fatalf("response %d: %s", i, code)
 		}
 	}
 	data, err := os.ReadFile(path)
