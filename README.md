@@ -428,6 +428,8 @@ Every supported release tag, such as `v0.2.0`, builds and includes all five Agen
 
 Set the GitHub Actions secret `PROBEX_RELEASE_SIGNING_KEY` to a persistent base64-encoded 32-byte Ed25519 seed before the first release. Generate it once with `openssl rand -base64 32` in a private environment. The workflow prepares the binaries, checksums, signatures, and complete `release.json` on a draft before publication. Every binary URL in the manifest points to an attachment on that tag.
 
+To publish an existing tag, open **Actions → Release → Run workflow**, choose `main`, and enter the tag (for example, `v0.4.0`). The workflow builds the source at that tag.
+
 After pushing the commit that sets the component versions, create a new tag with the GitHub CLI to trigger the build. Replace the example tag with the version you intend to publish.
 
 ```sh

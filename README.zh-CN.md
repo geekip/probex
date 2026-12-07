@@ -428,6 +428,8 @@ go test ./...
 
 首次发布前，在 GitHub Actions 中配置 Secret `PROBEX_RELEASE_SIGNING_KEY`，内容是长期使用的 Ed25519 签名种子（32 字节，标准 Base64 编码），可在私有环境运行 `openssl rand -base64 32` 生成。工作流先在草稿中准备两端制品、摘要、签名和完整的 `release.json`，再公开发布。每个清单中的下载地址都指向本次标签的附件。
 
+要补发已有标签，在 **Actions → Release → Run workflow** 选择 `main`，输入标签名（如 `v0.4.0`）。工作流会从该标签对应的源码构建。
+
 将包含组件版本的提交推送到 GitHub 后，可用 GitHub CLI 创建一个新标签来触发构建。示例中的标签请替换成要发布的版本。
 
 ```sh

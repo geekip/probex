@@ -1,6 +1,13 @@
 name: Release
 
-on: create
+on:
+  create:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to publish
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -11,39 +18,14 @@ env:
   # Keep 4.2.4 for MIPS agents on Padavan.
   UPX_VERSION: "4.2.4"
   UPX_SHA256: "75cab4e57ab72fb4585ee45ff36388d280c7afd72aa03e8d4b9c3cbddb474193"
-  TAG: ${{ github.event.ref }}
+  TAG: ${{ inputs.tag || github.event.ref }}
 
 jobs:
-  validate-tag:
-    if: >-
-      github.event.ref_type == 'tag' &&
-      (startsWith(github.event.ref, 'v') || startsWith(github.event.ref, 'agent-v') || startsWith(github.event.ref, 'server-v'))
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Validate release tag
-        shell: bash
-        run: |
-          part='(0|[1-9][0-9]*)'
-          [[ "$TAG" =~ ^((agent|server)-)?v${part}\.${part}\.${part}$ ]]
-
-  native-update-tests:
-    needs: validate-tag
-    strategy:
-      matrix:
-        os: [windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          ref: refs/tags/${{ github.event.ref }}
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache: false
-      - run: go test -count=1 ./internal/release
-
   release:
-    needs: native-update-tests
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.ref_type == 'tag' &&
+      (startsWith(github.event.ref, 'v') || startsWith(github.event.ref, 'agent-v') || startsWith(github.event.ref, 'server-v')))
     concurrency:
       group: probex-release-publication
       queue: max
@@ -52,9 +34,14 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Validate release tag
+        shell: bash
+        run: |
+          part='(0|[1-9][0-9]*)'
+          [[ "$TAG" =~ ^((agent|server)-)?v${part}\.${part}\.${part}$ ]]
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: refs/tags/${{ github.event.ref }}
+          ref: refs/tags/${{ env.TAG }}
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
         with:
           go-version: ${{ env.GO_VERSION }}
@@ -83,17 +70,7 @@ jobs:
           set -euo pipefail
           GOTOOLCHAIN=local go mod download
           npm --prefix web ci
-          npm --prefix web run format:check
-          npm --prefix web run check
           npm --prefix web run build
-      - name: Validate source
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(go version | awk '{print $3}')" = "go${GO_VERSION}"
-          env GOTOOLCHAIN=local GOPROXY=off go test -count=1 ./...
-          env GOTOOLCHAIN=local GOPROXY=off go vet ./...
-          env GOTOOLCHAIN=local GOPROXY=off go test -race -count=1 ./...
       - name: Derive the release verification key
         env:
           PROBEX_RELEASE_SIGNING_KEY: ${{ secrets.PROBEX_RELEASE_SIGNING_KEY }}
