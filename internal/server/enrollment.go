@@ -2,12 +2,9 @@ package server
 
 import (
 	"database/sql"
-	"errors"
 	"probex/internal/protocol"
 	"time"
 )
-
-var errEnrollment = errors.New("join key expired, consumed or invalid")
 
 func (s *Store) saveEnrollment(n *nodeRow, tokenHash string, expires time.Time, create bool) error {
 	if !create {
@@ -44,48 +41,29 @@ func (s *Store) saveEnrollment(n *nodeRow, tokenHash string, expires time.Time, 
 	return tx.Commit()
 }
 
-func (s *Store) enrollmentValid(id, tokenHash string) (bool, error) {
-	var stored, expiry string
-	err := s.db.QueryRow(`SELECT token_hash,expires_at FROM enrollments WHERE node_id=?`, id).Scan(&stored, &expiry)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
+// The first control connection promotes the same token from a pending
+// enrollment to the permanent node credential in one transaction.
+func activateToken(tx *sql.Tx, tokenHash string) (string, error) {
+	now := time.Now().UTC()
+	n, err := readNode(tx.QueryRow(`SELECT n.body,n.key_hash FROM enrollments e JOIN nodes n ON n.id=e.node_id
+		WHERE e.token_hash=? AND e.expires_at>? AND n.admission='invited'`, tokenHash, now.Format(timestampFormat)))
 	if err != nil {
-		return false, err
+		return "", err
 	}
-	deadline, err := time.Parse(time.RFC3339Nano, expiry)
-	if err != nil {
-		return false, err
+	n.Admission = "approved"
+	n.JoinedAt = &now
+	n.KeyExpiresAt = nil
+	n.KeyHash = tokenHash
+	if err := persistNode(tx, &n, false); err != nil {
+		return "", err
 	}
-	return time.Now().Before(deadline) && equal(stored, tokenHash), nil
-}
-
-func (s *Store) activateNode(id, keyHash, tokenHash string) error {
-	_, err := s.changeNode(id, func(tx *sql.Tx, n *nodeRow) error {
-		if n.Admission != "invited" {
-			return errEnrollment
-		}
-		var stored string
-		if err := tx.QueryRow(`SELECT token_hash FROM enrollments WHERE node_id=?`, id).Scan(&stored); err != nil {
-			return err
-		}
-		if !equal(stored, tokenHash) {
-			return errEnrollment
-		}
-		now := time.Now().UTC()
-		n.Admission = "approved"
-		n.JoinedAt = &now
-		n.KeyExpiresAt = nil
-		n.KeyHash = keyHash
-		_, err := tx.Exec(`DELETE FROM enrollments WHERE node_id=?`, id)
-		return err
-	})
-	return err
+	_, err = tx.Exec(`DELETE FROM enrollments WHERE node_id=?`, n.ID)
+	return n.ID, err
 }
 
 type invitation struct {
 	Node      protocol.Node `json:"node"`
-	Key       string        `json:"key"`
+	Token     string        `json:"token"`
 	ExpiresAt time.Time     `json:"expires_at"`
 }
 
@@ -104,23 +82,19 @@ func (s *Server) inviteNode(id, name string) (invitation, error) {
 			return invitation{}, err
 		}
 	}
-	join := protocol.Enrollment{Version: 1, Port: s.config.Port, Name: n.Name, Token: protocol.RandomID(), CA: s.config.CA, ExpiresAt: time.Now().UTC().Add(s.config.EnrollmentTTL)}
-	if err = s.store.saveEnrollment(&n, hash(join.Token), join.ExpiresAt, create); err != nil {
+	token := protocol.RandomID()
+	expires := time.Now().UTC().Add(s.config.EnrollmentTTL)
+	if err = s.store.saveEnrollment(&n, hash(token), expires, create); err != nil {
 		return invitation{}, err
 	}
-	join.NodeID = n.ID
 	n, err = s.store.node(n.ID)
 	if err != nil {
 		return invitation{}, err
 	}
 	n.SetStatus(false)
-	key, err := join.Encode()
-	if err != nil {
-		return invitation{}, err
-	}
-	s.scheduleEnrollmentExpiry(n.ID, join.ExpiresAt)
+	s.scheduleEnrollmentExpiry(n.ID, expires)
 	s.publishUpdate("nodes", n.ID, "")
-	return invitation{n.Node, key, join.ExpiresAt}, nil
+	return invitation{n.Node, token, expires}, nil
 }
 func (s *Server) scheduleEnrollmentExpiry(id string, expires time.Time) {
 	s.mu.Lock()

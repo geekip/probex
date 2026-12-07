@@ -69,15 +69,15 @@ func TestClearHistoryPreservesTerminalAndOtherNodes(t *testing.T) {
 func TestDeletedPendingIdentityCannotResubmit(t *testing.T) {
 	f := newFixture(t, true)
 	key := protocol.RandomID()
-	pending := candidate(f, "", key, "pending", "review")
+	pending := candidate(f, key, "pending", "review")
 	f.rpc("nodes.remove", pending.ID, "", nil, 200, nil)
-	candidate(f, pending.ID, key, "pending", "error")
+	candidate(f, key, "pending", "error")
 	var nodes []protocol.Node
 	f.rpc("nodes.list", "", "", nil, 200, &nodes)
 	if len(nodes) != 0 {
 		t.Fatal("deleted profile recreated node", nodes)
 	}
-	next := candidate(f, "", protocol.RandomID(), "pending", "review")
+	next := candidate(f, protocol.RandomID(), "pending", "review")
 	if next.ID == pending.ID {
 		t.Fatal("deleted ID reused")
 	}

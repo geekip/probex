@@ -37,6 +37,9 @@ func (s *Server) reserveTerminal(nodeID string, cancel context.CancelFunc) (*pee
 	if s.closed || p == nil || p.ctx.Err() != nil || len(p.terminals) >= protocol.MaxTerminals {
 		return nil, nil, operationError(409, "terminal_unavailable", "node offline or terminal limit reached (8)")
 	}
+	if !p.capabilities.Allows("terminal") {
+		return nil, nil, operationError(403, "terminal_disabled", "terminal is disabled on this agent")
+	}
 	t := &terminalPeer{id: protocol.RandomID(), cancel: cancel, events: make(chan protocol.Message, 16), exit: make(chan protocol.Message, 1)}
 	p.terminals[t.id] = t
 	s.agents.Add(1)
@@ -51,7 +54,7 @@ func (s *Server) releaseTerminal(p *peer, terminal *terminalPeer) {
 }
 
 func (s *Server) terminal(w http.ResponseWriter, r *http.Request, nodeID string) {
-	if r.Header.Get("Origin") != "" && !sameOrigin(r) {
+	if r.Header.Get("Origin") != "" && !s.sameOrigin(r) {
 		problem(w, r, 403, "origin rejected")
 		return
 	}
@@ -73,7 +76,8 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request, nodeID string)
 	}
 	p, terminal, err := s.reserveTerminal(nodeID, cancel)
 	if err != nil {
-		fileProblem(w, r, 409, "terminal_unavailable", err.Error())
+		failure := classifyError(err)
+		fileProblem(w, r, failure.Status, failure.Code, failure.Message)
 		return
 	}
 	defer s.releaseTerminal(p, terminal)
@@ -119,7 +123,7 @@ func (s *Server) terminal(w http.ResponseWriter, r *http.Request, nodeID string)
 func (s *Server) serveWebTerminal(ctx context.Context, cancel context.CancelFunc, conn browserPackets, nodeID, cwd string) {
 	p, terminal, err := s.reserveTerminal(nodeID, cancel)
 	if err != nil {
-		writeBrowserJSON(ctx, conn, protocol.Message{Type: "term_exit", Error: webtext.Message(webChinese(ctx), "terminal_unavailable", err.Error())})
+		writeBrowserJSON(ctx, conn, protocol.Message{Type: "term_exit", Error: webtext.Message(webChinese(ctx), classifyError(err).Code, err.Error())})
 		return
 	}
 	defer s.releaseTerminal(p, terminal)

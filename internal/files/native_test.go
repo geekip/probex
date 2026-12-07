@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"probex/internal/protocol"
@@ -34,6 +36,10 @@ func TestStreamingUploadAndDownloadIntegrity(t *testing.T) {
 		}
 	}
 	serviceRequest(t, s, "POST", "/uploads/"+u.ID+"/commit", "owner", nil, nil, 200, nil).Body.Close()
+	forgotten, _ := serveNativeTest(t, s, Request{Op: "upload.cancel", ID: u.ID, Owner: "owner"}, nil, io.Discard)
+	if forgotten.Failure != nil || s.uploads[u.ID] != nil {
+		t.Fatalf("completed upload status retained: %+v", forgotten)
+	}
 	readHash := sha256.New()
 	reply, n := serveNativeTest(t, s, Request{Op: "read", Path: file}, nil, readHash)
 	if n != blocks*UploadChunk || reply.Length != n || !bytes.Equal(readHash.Sum(nil), hash.Sum(nil)) {
@@ -53,6 +59,73 @@ func TestStreamingUploadAndDownloadIntegrity(t *testing.T) {
 		}
 	}
 	t.Logf("%d bytes, SHA-256 %x", reply.Length, hash.Sum(nil))
+}
+
+func TestPreparedUploadReleasesHandleUntilCommitOrCancel(t *testing.T) {
+	s := newService(t)
+	target := filepath.Join(t.TempDir(), "existing")
+	if err := os.WriteFile(target, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	u, err := s.createUpload("owner", UploadRequest{Path: target, Overwrite: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(op string) Reply {
+		reply, _ := serveNativeTest(t, s, Request{Op: op, Owner: "owner", ID: u.ID}, nil, io.Discard)
+		return reply
+	}
+	r := run("upload.prepare")
+	if r.Failure != nil || r.Upload == nil || r.Upload.State != "prepared" || s.uploads[u.ID].file != nil || !s.HasPendingUploads() {
+		t.Fatalf("prepare: %+v", r)
+	}
+	if data, err := os.ReadFile(target); err != nil || string(data) != "original" {
+		t.Fatalf("uncommitted target = %q, %v", data, err)
+	}
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	r = run("upload.commit")
+	if r.Failure == nil || r.Failure.Code != "exists" {
+		t.Fatalf("commit over directory: %+v", r)
+	}
+	if err := s.cancelOwner("owner"); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(filepath.Dir(target))
+	if err != nil || len(entries) != 1 || entries[0].Name() != "existing" || s.HasPendingUploads() {
+		t.Fatalf("cleanup: %v, %v", entries, err)
+	}
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("original"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	u, err = s.createUpload("new-owner", UploadRequest{Path: target, Overwrite: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runNew := func(op string) {
+		t.Helper()
+		reply, _ := serveNativeTest(t, s, Request{Op: op, Owner: "new-owner", ID: u.ID}, nil, io.Discard)
+		if reply.Failure != nil {
+			t.Fatal(reply.Failure)
+		}
+	}
+	runNew("upload.prepare")
+	if err := os.Chmod(target, 0600); err != nil {
+		t.Fatal(err)
+	}
+	runNew("upload.commit")
+	info, err := os.Stat(target)
+	if err != nil || info.Size() != 0 || runtime.GOOS != "windows" && info.Mode().Perm() != 0600 || s.HasPendingUploads() {
+		t.Fatalf("committed attributes: %v, %v", info, err)
+	}
+
 }
 
 func serveNativeTest(t *testing.T, s *Service, req Request, input io.Reader, dest io.Writer) (Reply, int64) {

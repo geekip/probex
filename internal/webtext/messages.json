@@ -22,6 +22,9 @@
     "download_failed": "下载未完成。",
     "exists": "目标已存在。",
     "file_changed": "文件已更改，请重新加载后重试。",
+    "command_disabled": "此节点已禁用单次命令。",
+    "forward_disabled": "此节点已禁用端口转发。",
+    "terminal_disabled": "终端已禁用。",
     "forward_port_unavailable": "端口不可用",
     "internal": "服务端操作失败。",
     "invalid_command": "命令或超时时间超出允许范围。",
@@ -64,6 +67,11 @@
     "version_required": "保存时需要提供文件的原始版本。"
   },
   "messages": {
+    "update the destination Agent to copy directories between nodes": "请更新目标节点的 Agent 后再跨节点复制文件夹。",
+    "only regular files and directories can be copied between nodes": "跨节点复制仅支持普通文件和文件夹。",
+    "source directory changed during copy": "源文件夹在复制期间发生变化。",
+    "source file changed during copy": "源文件在复制期间发生变化。",
+    "file management is disabled on this agent": "此节点已禁用文件管理。",
     "invalid password": "密码不正确",
     "invalid JSON body": "请求的 JSON 格式无效。",
     "origin rejected": "请求来源不受信任。",
@@ -135,6 +143,7 @@
     "command timed out": "命令执行超时。"
   },
   "details": {
+    "unsupported_copy_entry": "无法跨节点复制链接或特殊文件：{0}",
     "invalid_account_id": "账户 ID {0} 无效。",
     "unknown_user": "找不到用户 {0}。",
     "unknown_group": "找不到组 {0}。",

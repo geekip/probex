@@ -75,6 +75,10 @@
 .tab-title > svg {
   color: var(--muted);
 }
+.terminal-tab.terminal-disconnected,
+.terminal-tab.terminal-disconnected > svg {
+  color: var(--error);
+}
 .tab-close {
   display: flex;
   align-items: center;

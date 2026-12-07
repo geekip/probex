@@ -13,7 +13,11 @@
 | `src/shared/`             | 浏览器管理会话、认证失效通知、偏好设置和公共确认框。`i18n/` 分开保存中英文词条                                              |
 | `mock/`                   | 开发用 WebSocket 与附件服务、内存数据、终端和媒体样本。仅 `dev:mock` 启用                                                   |
 
-Web 提交管理密码后通过 HTTP(S) 获取会话 Cookie。每个标签页用一条同源的 `/ws/manage` 承载管理请求、订阅、终端和文件操作。媒体/PDF 预览与大附件走 HTTP(S)。使用 Vite 联调时，开发代理把 `/api`、`/ws`、`/healthz` 转给监听 `127.0.0.1:17891` 的 Go 服务端。Agent 和管理 CLI 使用原生 TCP/TLS。
+Web 首页通过 `GET /api/session` 检查当前 Cookie 是否有效，匿名访问时显示登录框。提交管理密码并通过已配置的二步验证后，服务端签发会话 Cookie。登录后的每个标签页用一条同源的 `/ws/manage` 承载管理请求、订阅、终端和文件操作。媒体/PDF 预览与大附件走 HTTP(S)。使用 Vite 联调时，开发代理把 `/api`、`/ws`、`/healthz` 转给监听 `127.0.0.1:17891` 的 Go 服务端。Agent 默认通过 `/ws/agent` 连接。服务端设为 `agent.enable_tcp: true` 时，Agent 使用原生 TCP/TLS，管理 CLI 始终使用原生协议。真实后端联调时，在 `probex-server` 的配置文件中设置 `"listen": "127.0.0.1:17891"`，通过 `probex-server --config FILE` 启动。
+
+Web 的「添加节点」和「重新生成节点令牌」均返回长期节点 token。将它填入 Agent 配置的 `token`，并在截止时间前首次连接。以后重连沿用相同 token。服务地址由设备上的 `server` 字段指定。待审核的自主注册在获准后由服务端签发节点 token，Agent 写回本地配置。节点信息面板显示 Agent 最近上报的版本。
+
+节点上报的 `info.capabilities` 决定工作区功能。禁用终端会关闭该节点的交互流和工具区，文件管理和端口转发标签按各自的能力显示。单次命令权限独立，命令历史仍可查看。未上报能力的旧节点保留原有入口。
 
 ## 连接、事件与界面状态
 

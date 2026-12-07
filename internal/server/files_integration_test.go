@@ -579,18 +579,15 @@ func TestFilesTasksStayBoundToTheirNode(t *testing.T) {
 	first := f.node()
 	b := newFileBrowser(t, f, first.ID)
 	var joined struct {
-		Key string `json:"key"`
+		Node  protocol.Node `json:"node"`
+		Token string        `json:"token"`
 	}
 	f.rpc("nodes.add", "", "", map[string]string{"name": "file-second"}, 200, &joined)
-	join, err := protocol.DecodeEnrollment(joined.Key)
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	state := filepath.Join(t.TempDir(), "second.json")
+	cfg := writeAgentConfig(t, filepath.Join(t.TempDir(), "second.json"), f.http.AgentURL, joined.Token)
 	go func() {
-		done <- agent.Run(ctx, agent.Config{Server: f.http.NativeURL, JoinKey: joined.Key, State: state})
+		done <- agent.Run(ctx, cfg)
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -604,7 +601,7 @@ func TestFilesTasksStayBoundToTheirNode(t *testing.T) {
 		f.rpc("nodes.list", "", "", nil, 200, &nodes)
 		online := false
 		for _, n := range nodes {
-			if n.ID == join.NodeID && n.Online {
+			if n.ID == joined.Node.ID && n.Online {
 				online = true
 			}
 		}
@@ -618,7 +615,7 @@ func TestFilesTasksStayBoundToTheirNode(t *testing.T) {
 	}
 	firstDir, secondDir := t.TempDir(), t.TempDir()
 	second := *b
-	second.node = join.NodeID
+	second.node = joined.Node.ID
 	a := b.upload(t, files.Request{Op: "upload.begin", Upload: &files.UploadRequest{Path: filepath.Join(firstDir, "first"), Size: 3}}, "", 200)
 	next := second.upload(t, files.Request{Op: "upload.begin", Upload: &files.UploadRequest{Path: filepath.Join(secondDir, "second"), Size: 3}}, "", 200)
 	// A valid upload ID from another node cannot redirect writes between nodes.

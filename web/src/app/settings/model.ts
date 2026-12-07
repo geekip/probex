@@ -9,34 +9,35 @@ export const fileColumns = {
 } as const;
 
 export type BrowserSettings = {
+  title: string;
   editor: {
     palette: string;
     font: string;
-    fontSize: number;
-    lineHeight: number;
-    lineNumbers: boolean;
-    wordWrap: boolean;
-    tabWidth: number;
+    font_size: number;
+    line_height: number;
+    line_numbers: boolean;
+    word_wrap: boolean;
+    tab_width: number;
     indentation: 'spaces' | 'tabs';
-    autoSave: boolean;
-    previewLines: number;
+    auto_save: boolean;
+    preview_lines: number;
   };
   terminal: {
     palette: string;
     font: string;
-    fontSize: number;
-    lineHeight: number;
-    cursorStyle: 'block' | 'bar' | 'underline';
-    cursorBlink: boolean;
-    confirmPaste: boolean;
+    font_size: number;
+    line_height: number;
+    cursor_style: 'block' | 'bar' | 'underline';
+    cursor_blink: boolean;
+    confirm_paste: boolean;
   };
   files: {
     hidden: boolean;
     columns: string[];
     sort: string;
     order: 'asc' | 'desc';
-    directoriesFirst: boolean;
-    rowHeight: number;
+    directories_first: boolean;
+    row_height: number;
   };
   transfers: { conflict: 'ask' | 'skip' | 'replace' };
   shortcuts: Record<string, string>;
@@ -48,13 +49,17 @@ export function browserDefaults(): BrowserSettings {
 
 export type GlobalSettings = {
   browser: BrowserSettings;
-  agent: { reportInterval: number };
-  server: { commandTimeout: number; historyDays: number; sessionHours: number };
+  agent: { report_interval: number };
+  server: {
+    command_timeout: number;
+    command_history_days: number;
+    session_hours: number;
+  };
 };
 
 export type SettingsPatch = {
   browser?: {
-    [K in keyof BrowserSettings]?: K extends 'shortcuts'
+    [K in keyof BrowserSettings]?: K extends 'title' | 'shortcuts'
       ? BrowserSettings[K]
       : Partial<BrowserSettings[K]>;
   };

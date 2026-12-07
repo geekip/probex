@@ -5,8 +5,10 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -39,13 +41,35 @@ func (l *browserListener) Accept() (net.Conn, error) {
 	}
 }
 
-// Serve accepts native and, when enabled, browser connections until ctx is canceled.
+// Serve accepts Agent WebSockets, native management and optional Web UI traffic.
 func (s *Server) Serve(ctx context.Context, listener net.Listener, tlsConfig *tls.Config) error {
-	var handler http.Handler
-	if !s.config.DisableWeb {
-		handler = s.Handler()
+	if tlsConfig == nil && !s.config.DisableWeb {
+		ctx = withLocalProxyAddresses(ctx, listener.Addr())
 	}
-	return serveIngress(ctx, listener, tlsConfig, handler, s.serveNative)
+	return serveIngress(ctx, listener, tlsConfig, s.Handler(), s.serveNative)
+}
+
+type localProxyAddressesKey struct{}
+
+func withLocalProxyAddresses(ctx context.Context, bound net.Addr) context.Context {
+	tcp, ok := bound.(*net.TCPAddr)
+	if !ok || !tcp.IP.IsLoopback() {
+		return ctx
+	}
+	addresses, err := net.InterfaceAddrs()
+	if err != nil {
+		log.Printf("cannot detect local proxy addresses on %s: %v", bound, err)
+		return ctx
+	}
+	// A local connection can reach loopback with an interface IP as its source
+	// after masquerading. Trust the assigned addresses, never their subnets.
+	ips := make(map[netip.Addr]struct{}, len(addresses))
+	for _, address := range addresses {
+		if prefix, err := netip.ParsePrefix(address.String()); err == nil {
+			ips[prefix.Addr().Unmap()] = struct{}{}
+		}
+	}
+	return context.WithValue(ctx, localProxyAddressesKey{}, ips)
 }
 
 func serveIngress(ctx context.Context, listener net.Listener, tlsConfig *tls.Config, handler http.Handler, native func(context.Context, net.Conn)) error {
@@ -53,22 +77,14 @@ func serveIngress(ctx context.Context, listener net.Listener, tlsConfig *tls.Con
 	defer cancel()
 	if tlsConfig != nil {
 		tlsConfig = tlsConfig.Clone()
-		tlsConfig.NextProtos = []string{protocol.NativeALPN}
-		if handler != nil {
-			tlsConfig.NextProtos = append(tlsConfig.NextProtos, "h2", "http/1.1")
-		}
+		tlsConfig.NextProtos = []string{protocol.NativeALPN, "h2", "http/1.1"}
 	}
-	var web *browserListener
-	var srv *http.Server
-	var httpDone chan error
-	if handler != nil {
-		web = &browserListener{listener.Addr(), make(chan net.Conn), ctx, cancel}
-		srv = &http.Server{Handler: handler, ReadHeaderTimeout: ingressTimeout, IdleTimeout: 90 * time.Second,
-			BaseContext: func(net.Listener) context.Context { return ctx },
-		}
-		httpDone = make(chan error, 1)
-		go func() { httpDone <- srv.Serve(web) }()
+	web := &browserListener{listener.Addr(), make(chan net.Conn), ctx, cancel}
+	srv := &http.Server{Handler: handler, ReadHeaderTimeout: ingressTimeout, IdleTimeout: 90 * time.Second,
+		BaseContext: func(net.Listener) context.Context { return ctx },
 	}
+	httpDone := make(chan error, 1)
+	go func() { httpDone <- srv.Serve(web) }()
 	stop := context.AfterFunc(ctx, func() { listener.Close() })
 	defer stop()
 	var workers sync.WaitGroup
@@ -82,20 +98,15 @@ func serveIngress(ctx context.Context, listener net.Listener, tlsConfig *tls.Con
 		workers.Go(func() { routeIngress(ctx, conn, tlsConfig, web, native) })
 	}
 	cancel()
-	var err error
-	if srv != nil {
-		shutdown, finish := context.WithTimeout(context.Background(), 5*time.Second)
-		err = srv.Shutdown(shutdown)
-		finish()
-		if err != nil {
-			srv.Close()
-		}
+	shutdown, finish := context.WithTimeout(context.Background(), 5*time.Second)
+	err := srv.Shutdown(shutdown)
+	finish()
+	if err != nil {
+		srv.Close()
 	}
 	workers.Wait()
-	if httpDone != nil {
-		if httpErr := <-httpDone; httpErr != nil && !errors.Is(httpErr, http.ErrServerClosed) && !errors.Is(httpErr, net.ErrClosed) {
-			return httpErr
-		}
+	if httpErr := <-httpDone; httpErr != nil && !errors.Is(httpErr, http.ErrServerClosed) && !errors.Is(httpErr, net.ErrClosed) {
+		return httpErr
 	}
 	if !errors.Is(acceptErr, net.ErrClosed) {
 		return acceptErr
@@ -142,10 +153,6 @@ func routeIngress(ctx context.Context, raw net.Conn, tlsConfig *tls.Config, web 
 	if isNative {
 		defer conn.Close()
 		native(ctx, conn)
-		return
-	}
-	if web == nil {
-		raw.Close()
 		return
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {

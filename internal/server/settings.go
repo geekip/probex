@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"probex/internal/protocol"
+	"probex/internal/release"
 	"probex/web"
 	"reflect"
 	"runtime"
@@ -20,71 +21,73 @@ import (
 	"time"
 )
 
+type browserSettings struct {
+	Title  string `json:"title"`
+	Editor struct {
+		Palette      string  `json:"palette"`
+		Font         string  `json:"font"`
+		FontSize     int     `json:"font_size"`
+		LineHeight   float64 `json:"line_height"`
+		LineNumbers  bool    `json:"line_numbers"`
+		WordWrap     bool    `json:"word_wrap"`
+		TabWidth     int     `json:"tab_width"`
+		Indentation  string  `json:"indentation"`
+		AutoSave     bool    `json:"auto_save"`
+		PreviewLines int     `json:"preview_lines"`
+	} `json:"editor"`
+	Terminal terminalSettings `json:"terminal"`
+	Files    struct {
+		Hidden           bool     `json:"hidden"`
+		Columns          []string `json:"columns"`
+		Sort             string   `json:"sort"`
+		Order            string   `json:"order"`
+		DirectoriesFirst bool     `json:"directories_first"`
+		RowHeight        int      `json:"row_height"`
+	} `json:"files"`
+	Transfers struct {
+		Conflict string `json:"conflict"`
+	} `json:"transfers"`
+	Shortcuts map[string]string `json:"shortcuts"`
+}
+
 type settings struct {
-	Browser struct {
-		Editor struct {
-			Palette      string  `json:"palette"`
-			Font         string  `json:"font"`
-			FontSize     int     `json:"fontSize"`
-			LineHeight   float64 `json:"lineHeight"`
-			LineNumbers  bool    `json:"lineNumbers"`
-			WordWrap     bool    `json:"wordWrap"`
-			TabWidth     int     `json:"tabWidth"`
-			Indentation  string  `json:"indentation"`
-			AutoSave     bool    `json:"autoSave"`
-			PreviewLines int     `json:"previewLines"`
-		} `json:"editor"`
-		Terminal terminalSettings `json:"terminal"`
-		Files    struct {
-			Hidden           bool     `json:"hidden"`
-			Columns          []string `json:"columns"`
-			Sort             string   `json:"sort"`
-			Order            string   `json:"order"`
-			DirectoriesFirst bool     `json:"directoriesFirst"`
-			RowHeight        int      `json:"rowHeight"`
-		} `json:"files"`
-		Transfers struct {
-			Conflict string `json:"conflict"`
-		} `json:"transfers"`
-		Shortcuts map[string]string `json:"shortcuts"`
-	} `json:"browser"`
-	Agent struct {
-		ReportInterval int `json:"reportInterval"`
+	Browser browserSettings `json:"browser"`
+	Agent   struct {
+		ReportInterval int `json:"report_interval"`
 	} `json:"agent"`
 	Server struct {
-		CommandTimeout int `json:"commandTimeout"`
-		HistoryDays    int `json:"historyDays"`
-		SessionHours   int `json:"sessionHours"`
+		CommandTimeout int `json:"command_timeout"`
+		HistoryDays    int `json:"command_history_days"`
+		SessionHours   int `json:"session_hours"`
 	} `json:"server"`
 }
 
 type terminalSettings struct {
 	Palette      string  `json:"palette"`
 	Font         string  `json:"font"`
-	FontSize     int     `json:"fontSize"`
-	LineHeight   float64 `json:"lineHeight"`
-	CursorStyle  string  `json:"cursorStyle"`
-	CursorBlink  bool    `json:"cursorBlink"`
-	ConfirmPaste bool    `json:"confirmPaste"`
+	FontSize     int     `json:"font_size"`
+	LineHeight   float64 `json:"line_height"`
+	CursorStyle  string  `json:"cursor_style"`
+	CursorBlink  bool    `json:"cursor_blink"`
+	ConfirmPaste bool    `json:"confirm_paste"`
 }
 
-func (t *terminalSettings) UnmarshalJSON(data []byte) error {
-	type current terminalSettings
-	// Allow old config.json files to load after removing history settings.
-	input := struct {
-		*current
-		RestoreHistory json.RawMessage `json:"restoreHistory"`
-		HistoryLines   json.RawMessage `json:"historyLines"`
-	}{current: (*current)(t)}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	return decoder.Decode(&input)
+func (c diskConfig) webSettings() settings {
+	var s settings
+	s.Browser = c.Browser
+	s.Agent.ReportInterval = c.Agent.ReportInterval
+	s.Server.CommandTimeout = c.Server.CommandTimeout
+	s.Server.HistoryDays = c.Server.HistoryDays
+	s.Server.SessionHours = c.Server.SessionHours
+	return s
 }
 
-type diskConfig struct {
-	startupConfig
-	TwoFactor totpConfig `json:"twoFactor,omitzero"`
-	Settings  settings   `json:"settings"`
+func (c *diskConfig) applySettings(s settings) {
+	c.Browser = s.Browser
+	c.Agent.ReportInterval = s.Agent.ReportInterval
+	c.Server.CommandTimeout = s.Server.CommandTimeout
+	c.Server.HistoryDays = s.Server.HistoryDays
+	c.Server.SessionHours = s.Server.SessionHours
 }
 
 type settingsStore struct {
@@ -114,14 +117,6 @@ func (s settings) clone() settings {
 
 func defaultSettings() settings { return settingsDefaults.clone() }
 
-func (s *settings) normalizeShortcuts() {
-	for id, key := range s.Browser.Shortcuts {
-		if fallback, exists := shortcutDefaults[id]; !exists || key == fallback || strings.ContainsRune(key, ' ') {
-			delete(s.Browser.Shortcuts, id)
-		}
-	}
-}
-
 func settingsDelta(current, defaults map[string]any) map[string]any {
 	changes := make(map[string]any)
 	for name, value := range current {
@@ -143,12 +138,10 @@ func configObject(value diskConfig) (map[string]any, error) {
 		return nil, err
 	}
 	var result map[string]any
-	err = json.Unmarshal(encoded, &result)
+	decoder := json.NewDecoder(bytes.NewReader(encoded))
+	decoder.UseNumber()
+	err = decoder.Decode(&result)
 	return result, err
-}
-
-func defaultDiskConfig() diskConfig {
-	return diskConfig{startupConfig: defaultStartupConfig(), Settings: defaultSettings()}
 }
 
 func readConfig(path string) (diskConfig, error) {
@@ -167,46 +160,56 @@ func readConfig(path string) (diskConfig, error) {
 	}
 	decoder := json.NewDecoder(file)
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&config); err != nil && err != io.EOF {
+	document := &config
+	if err := decoder.Decode(&document); err != nil {
 		return config, fmt.Errorf("invalid configuration %s: %w", path, err)
+	}
+	if document == nil {
+		return config, fmt.Errorf("invalid configuration %s: expected a JSON object", path)
+	}
+	if config.Update.ReleaseType == "github" && config.Update.ReleaseURI == "" {
+		config.Update.ReleaseURI = release.DefaultRepo
 	}
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		return config, fmt.Errorf("unexpected data in %s", path)
 	}
-	if (config.Password != "" || config.TwoFactor != (totpConfig{})) && runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
+	if (config.Security.Password != "" || config.Security.totpConfig != (totpConfig{})) && runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
 		return config, fmt.Errorf("configuration %s contains management credentials and must be accessible only to its owner", path)
 	}
-	if config.TwoFactor != (totpConfig{}) && !config.TwoFactor.valid() {
-		return config, fmt.Errorf("invalid twoFactor configuration in %s", path)
+	if config.Security.totpConfig != (totpConfig{}) && !config.Security.valid() {
+		return config, fmt.Errorf("invalid two-factor configuration in %s", path)
 	}
-	config.Settings.normalizeShortcuts()
-	return config, config.Settings.validate()
+	if config.TLS.Enable && (config.TLS.Cert == "" || config.TLS.Key == "") {
+		return config, fmt.Errorf("tls.enable requires tls.cert and tls.key")
+	}
+	prefs := config.webSettings()
+	if err := prefs.validateAndNormalize(); err != nil {
+		return config, err
+	}
+	config.applySettings(prefs)
+	return config, nil
 }
 
-func openSettings(path, initialPassword string) (*settingsStore, error) {
+func openSettings(path string) (*settingsStore, error) {
 	path, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
 	}
 	config, err := readConfig(path)
-	missing := errors.Is(err, os.ErrNotExist)
-	if err != nil && !missing {
-		return nil, err
+	if err != nil {
+		return nil, fmt.Errorf("read server configuration %s: %w", path, err)
 	}
 	store := &settingsStore{path: path, data: config}
-	if missing || config.Password == "" {
-		if initialPassword == "" {
-			initialPassword = protocol.RandomID()
-		}
-		store.data.Password = initialPassword
-		if err := store.persist(store.data, missing); err != nil {
+	if config.Security.Password == "" {
+		store.data.Security.Password = protocol.RandomID()
+		if err := store.persist(store.data); err != nil {
 			return nil, err
 		}
 	}
 	return store, nil
 }
 
-func (s *settingsStore) persist(config diskConfig, create bool) error {
+func (s *settingsStore) persist(config diskConfig) error {
 	if s.path == "" {
 		return nil
 	}
@@ -214,7 +217,11 @@ func (s *settingsStore) persist(config diskConfig, create bool) error {
 	if err != nil {
 		return err
 	}
-	defaults, err := configObject(defaultDiskConfig())
+	base := defaultDiskConfig()
+	if config.Update.ReleaseType == "github" {
+		base.Update.ReleaseURI = release.DefaultRepo
+	}
+	defaults, err := configObject(base)
 	if err != nil {
 		return err
 	}
@@ -233,31 +240,28 @@ func (s *settingsStore) persist(config diskConfig, create bool) error {
 	if err := errors.Join(writeErr, file.Close()); err != nil {
 		return err
 	}
-	if create {
-		return os.Link(file.Name(), s.path)
-	}
 	return os.Rename(file.Name(), s.path)
 }
 
 func (s *settingsStore) current() settings {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.data.Settings
+	return s.data.webSettings()
 }
 
 func (s *settingsStore) credentials() (string, totpConfig) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.data.Password, s.data.TwoFactor
+	return s.data.Security.Password, s.data.Security.totpConfig
 }
 
 func (s *settingsStore) saveCredentials(password string, factor totpConfig) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	next := s.data
-	next.Password = password
-	next.TwoFactor = factor
-	if err := s.persist(next, false); err != nil {
+	next.Security.Password = password
+	next.Security.totpConfig = factor
+	if err := s.persist(next); err != nil {
 		return err
 	}
 	s.data = next
@@ -267,8 +271,7 @@ func (s *settingsStore) saveCredentials(password string, factor totpConfig) erro
 func (s *settingsStore) update(patch json.RawMessage) (settings, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next := s.data
-	next.Settings = next.Settings.clone()
+	prefs := s.data.webSettings().clone()
 	var fields struct {
 		Browser struct {
 			Shortcuts json.RawMessage `json:"shortcuts"`
@@ -278,40 +281,43 @@ func (s *settingsStore) update(patch json.RawMessage) (settings, error) {
 		return settings{}, operationError(400, "invalid_params", "invalid settings")
 	}
 	if fields.Browser.Shortcuts != nil {
-		next.Settings.Browser.Shortcuts = make(map[string]string)
+		prefs.Browser.Shortcuts = make(map[string]string)
 	}
 	decoder := json.NewDecoder(bytes.NewReader(patch))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&next.Settings); err != nil {
+	if err := decoder.Decode(&prefs); err != nil {
 		return settings{}, operationError(400, "invalid_params", "invalid settings")
 	}
-	next.Settings.normalizeShortcuts()
-	if err := next.Settings.validate(); err != nil {
+	if err := prefs.validateAndNormalize(); err != nil {
 		return settings{}, err
 	}
-	return s.commitSettings(next)
+	return s.commitSettings(prefs)
 }
 
 func (s *settingsStore) reset() (settings, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next := s.data
-	next.Settings = defaultSettings()
-	return s.commitSettings(next)
+	return s.commitSettings(defaultSettings())
 }
 
-func (s *settingsStore) commitSettings(next diskConfig) (settings, error) {
-	if reflect.DeepEqual(next.Settings, s.data.Settings) {
-		return s.data.Settings, nil
+func (s *settingsStore) commitSettings(prefs settings) (settings, error) {
+	if reflect.DeepEqual(prefs, s.data.webSettings()) {
+		return prefs, nil
 	}
-	if err := s.persist(next, false); err != nil {
+	next := s.data
+	next.applySettings(prefs)
+	if err := s.persist(next); err != nil {
 		return settings{}, err
 	}
 	s.data = next
-	return next.Settings, nil
+	return prefs, nil
 }
 
-func (s settings) validate() error {
+func (s *settings) validateAndNormalize() error {
+	s.Browser.Title = strings.TrimSpace(s.Browser.Title)
+	if s.Browser.Title == "" {
+		s.Browser.Title = settingsDefaults.Browser.Title
+	}
 	editor, term, files := s.Browser.Editor, s.Browser.Terminal, s.Browser.Files
 	if editor.Font == "" || editor.FontSize < 8 || editor.FontSize > 32 || editor.LineHeight < 1 || editor.LineHeight > 2 ||
 		editor.TabWidth < 1 || editor.TabWidth > 16 || editor.PreviewLines < 1 || editor.PreviewLines > 10000 ||
@@ -327,6 +333,15 @@ func (s settings) validate() error {
 		files.Order != "asc" && files.Order != "desc" ||
 		s.Browser.Transfers.Conflict != "ask" && s.Browser.Transfers.Conflict != "skip" && s.Browser.Transfers.Conflict != "replace" {
 		return operationError(400, "invalid_params", "invalid settings choice")
+	}
+	for id, key := range s.Browser.Shortcuts {
+		fallback, exists := shortcutDefaults[id]
+		if !exists {
+			return operationError(400, "invalid_params", fmt.Sprintf("unknown shortcut %q", id))
+		}
+		if key == fallback || strings.ContainsRune(key, ' ') {
+			delete(s.Browser.Shortcuts, id)
+		}
 	}
 	return nil
 }

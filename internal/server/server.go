@@ -10,10 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"probex/internal/protocol"
+	"probex/internal/release"
 	"strings"
 	"sync"
 	"time"
@@ -24,17 +25,25 @@ import (
 
 type Config struct {
 	Password          string
+	TrustedProxies    []netip.Prefix
+	AgentTCP          bool
 	AllowRegistration bool
 	AutoApprove       bool
-	Port              int
-	CA                string
 	EnrollmentTTL     time.Duration
 	LocalNode         bool
 	DisableWeb        bool
 	settings          *settingsStore
-	passwordOverride  bool
+	releaseSource     *release.Source
 }
 type peer struct {
+	capabilities             *protocol.AgentCapabilities
+	installUpdates, updating bool
+	agentVersion             string
+	updateTarget             string
+	pendingRelease           *cachedRelease
+	fileTasks                int
+	uploadOwners             map[string]string // Pending Web uploads, indexed by Agent upload ID.
+
 	ctx       context.Context
 	streams   map[string]*dataStream
 	conn      *protocol.NativeSession
@@ -42,9 +51,14 @@ type peer struct {
 	terminals map[string]*terminalPeer
 }
 type Server struct {
-	updates    updateHub
-	filesMu    sync.Mutex
-	fileOwners map[string]*fileOwner
+	agentDownloadCtx     context.Context
+	cancelAgentDownloads context.CancelFunc
+	releaseCache         map[string]*cachedRelease
+	restarting           bool
+	agentRelease         release.Component
+	updates              updateHub
+	filesMu              sync.Mutex
+	fileOwners           map[string]*fileOwner
 
 	downloads     map[string]*downloadTask
 	forwardsMu    sync.Mutex
@@ -82,7 +96,7 @@ func New(store *Store, config Config) (*Server, error) {
 	}
 	if config.settings == nil {
 		defaults := defaultDiskConfig()
-		defaults.Password = config.Password
+		defaults.Security.Password = config.Password
 		config.settings = &settingsStore{data: defaults}
 	}
 	s := &Server{store: store, config: config, settings: config.settings, peers: map[string]*peer{}, forwards: map[string]*forwardRuntime{}}
@@ -95,7 +109,8 @@ func New(store *Store, config Config) (*Server, error) {
 		s.auth.challenges = make(map[string]time.Time)
 	}
 	s.auth.native = make(map[*protocol.NativeSession]struct{})
-	list, err := store.forwards(config.LocalNode)
+	// The built-in node restores its own rules after reporting this launch's permissions.
+	list, err := store.forwards(false, "")
 	if err != nil {
 		return nil, err
 	}
@@ -121,6 +136,12 @@ func New(store *Store, config Config) (*Server, error) {
 			}
 		}
 	}()
+	for _, f := range list {
+		if !f.disabled {
+			sockets, err := listenForward(f, forwardSockets{})
+			s.startForward(f, sockets, err)
+		}
+	}
 	if config.LocalNode {
 		if err := s.startLocalNode(); err != nil {
 			s.Close()
@@ -132,15 +153,21 @@ func New(store *Store, config Config) (*Server, error) {
 			s.scheduleEnrollmentExpiry(node.ID, *node.KeyExpiresAt)
 		}
 	}
-	for _, f := range list {
-		sockets, err := listenForward(f, forwardSockets{})
-		s.startForward(f, sockets, err)
-	}
+
 	return s, nil
 }
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	if !s.config.AgentTCP {
+		mux.HandleFunc("GET "+protocol.AgentWebSocketPath, s.serveAgentWS)
+	}
+	if s.config.DisableWeb {
+		return mux
+	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
+	mux.HandleFunc("GET /api/session", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]bool{"authenticated": s.sessionID(r) != ""})
+	})
 	mux.HandleFunc("POST /api/login", s.login)
 	mux.HandleFunc("POST /api/logout", s.browserOnly(s.logout))
 	mux.HandleFunc("GET /ws/files", s.browserOnly(s.webFiles))
@@ -188,24 +215,61 @@ func equal(a, b string) bool {
 	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
 }
 func hash(value string) string { h := sha256.Sum256([]byte(value)); return hex.EncodeToString(h[:]) }
-func sameOrigin(r *http.Request) bool {
+func (s *Server) sameOrigin(r *http.Request) bool {
+	return s.originRejection(r) == ""
+}
+
+func (s *Server) originRejection(r *http.Request) string {
 	u, err := url.Parse(r.Header.Get("Origin"))
+	if err != nil || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return "invalid_origin"
+	}
 	scheme := "http"
-	if secureRequest(r) {
+	if s.secureRequest(r) {
 		scheme = "https"
 	}
-	return err == nil && u.Scheme == scheme && strings.EqualFold(u.Host, r.Host) && u.User == nil && u.Path == "" && u.RawQuery == "" && u.Fragment == ""
+	if u.Scheme != scheme {
+		return "scheme_mismatch expected_scheme=" + scheme
+	}
+	if !strings.EqualFold(u.Host, r.Host) {
+		requestHost := url.URL{Host: r.Host}
+		if strings.EqualFold(u.Hostname(), requestHost.Hostname()) && u.Port() != requestHost.Port() {
+			return "port_mismatch"
+		}
+		return "host_mismatch"
+	}
+	return ""
 }
-func secureRequest(r *http.Request) bool {
+func (s *Server) secureRequest(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	return err == nil && net.ParseIP(host).IsLoopback() && r.Header.Get("X-Forwarded-Proto") == "https"
+	proto := r.Header.Values("X-Forwarded-Proto")
+	if len(proto) != 1 || proto[0] != "https" {
+		return false
+	}
+	peer, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil {
+		return false
+	}
+	ip := peer.Addr().Unmap()
+	if ip.IsLoopback() {
+		return true
+	}
+	local, _ := r.Context().Value(localProxyAddressesKey{}).(map[netip.Addr]struct{})
+	if _, ok := local[ip]; ok {
+		return true
+	}
+	for _, network := range s.config.TrustedProxies {
+		if network.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
-func sessionCookieName(r *http.Request) string {
-	if secureRequest(r) {
+func (s *Server) sessionCookieName(r *http.Request) string {
+	if s.secureRequest(r) {
 		return "probex_session"
 	}
 	return "probex_session_http"

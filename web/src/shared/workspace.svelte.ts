@@ -1,5 +1,5 @@
 import { createContext, untrack } from 'svelte';
-import { ApiError, unauthorized } from './api';
+import { api, ApiError, unauthorized } from './api';
 import {
   attachManagement,
   detachManagement,
@@ -10,7 +10,7 @@ import {
 import { language, t } from './settings.svelte';
 import { updateKey, type UpdateNotice, type UpdateScope } from './updates';
 
-export function createWorkspaceConnection() {
+export function createWorkspaceConnection(onSession: () => void) {
   let owner = $state('');
   let socket: WebSocket | undefined,
     ready: Promise<string> | undefined,
@@ -53,15 +53,24 @@ export function createWorkspaceConnection() {
         socket.send(JSON.stringify({ type: 'unsubscribe', ...scope }));
     };
   }
-  function reconnect() {
-    if (closed || reconnectTimer !== undefined) return;
+  function reconnect(previous: WebSocket) {
+    if (closed || socket !== previous || reconnectTimer !== undefined) return;
     reconnectTimer = setTimeout(async () => {
       reconnectTimer = undefined;
-      if (closed || socket) return;
       try {
-        if (!closed) await connect();
+        const { authenticated } = await api<{ authenticated: boolean }>(
+          'session',
+        );
+        // Logout or a new sign-in can supersede this disconnected socket.
+        if (closed || socket !== previous) return;
+        if (!authenticated) {
+          close();
+          unauthorized();
+          return;
+        }
+        await connect();
       } catch {
-        reconnect();
+        reconnect(previous);
       }
     }, reconnectDelay);
     reconnectDelay = Math.min(reconnectDelay * 2, 30000);
@@ -120,6 +129,7 @@ export function createWorkspaceConnection() {
               JSON.stringify({ type: 'subscribe', ...listener.scope }),
             );
           }
+          onSession();
           resolve(owner);
         } else if ('topic' in frame) {
           const notice = frame as UpdateNotice;
@@ -130,16 +140,16 @@ export function createWorkspaceConnection() {
           }
         }
       };
-      connection.onerror = () => reject(new Error(t('fileSessionError')));
+      connection.onerror = () =>
+        reject(new Error(t('managementConnectionError')));
       connection.onclose = () => {
         detachManagement(connection);
-        reject(new Error(t('fileSessionEnded')));
+        reject(new Error(t('managementConnectionError')));
         if (socket !== connection) return;
-        socket = undefined;
         owner = '';
         ready = undefined;
         for (const listener of listeners.values()) listener.ready = false;
-        reconnect();
+        reconnect(connection);
       };
     });
     return ready;

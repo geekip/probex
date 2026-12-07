@@ -43,7 +43,7 @@
   import { listDirectory, fileBatch, fileMetadata } from './directory';
   import { selectRows } from './selection';
   import FileActions from './FileActions.svelte';
-  import { clipboard } from './clipboard.svelte';
+  import { clipboard, copyNodeEntries } from './clipboard.svelte';
   import { droppedFiles } from '@/features/transfers/picker';
   import { t } from '@/shared/settings.svelte';
   import EditorEmptyState from './editor/EditorEmptyState.svelte';
@@ -55,7 +55,14 @@
     browserSettings,
     saveSettings,
   } from '@/app/settings/preferences.svelte';
-  import { shortcutsFor, type Actions } from '@/app/settings/shortcuts';
+  import {
+    defaultShortcut,
+    keystroke,
+    shortcut,
+    shortcutLabel,
+    shortcutsFor,
+    type Actions,
+  } from '@/app/settings/shortcuts';
   let {
     node,
     active,
@@ -88,7 +95,13 @@
     selection = $state<string[]>([]),
     anchor = $state('');
   const view = $derived(browserSettings.files);
-  const { hidden, columns, sort, order, rowHeight } = $derived(view);
+  const {
+    hidden,
+    columns,
+    sort,
+    order,
+    row_height: rowHeight,
+  } = $derived(view);
   let query = $state('');
   let fileSearch: SearchPopover;
   let operating = $state(false),
@@ -116,10 +129,10 @@
   let opened = false;
   let pendingDirectoryLink = '';
   let uploadPicker: UploadPicker;
-  let uploadController: AbortController | undefined;
+  let operationController: AbortController | undefined;
   let uploadPlan = $state.raw<UploadPlan | null>(null);
   onDestroy(() => {
-    uploadController?.abort();
+    operationController?.abort();
     patchController?.abort();
     clearTimeout(patchTimer);
   });
@@ -133,7 +146,7 @@
   );
   const visibleEntries = $derived(
     [...matches].sort((a, b) =>
-      compareFileEntries(a, b, sort, order, view.directoriesFirst),
+      compareFileEntries(a, b, sort, order, view.directories_first),
     ),
   );
   const visibleDirectories = $derived(
@@ -597,9 +610,64 @@
     }
   }
   function setClipboard(cut: boolean, items: FileEntry[]) {
-    clipboard.nodeID = node.id;
-    clipboard.cut = cut;
-    clipboard.entries = items.map((entry) => ({ ...entry }));
+    copyNodeEntries(node.id, node.name, cut, items);
+  }
+  function pasteNodes(target: FileEntry) {
+    const source = { id: clipboard.nodeID, name: clipboard.nodeName };
+    const items = [...clipboard.entries];
+    if (source.id === node.id) return transfer(items, target, clipboard.cut);
+    if (clipboard.cut) return;
+    return fileOperation(async () => {
+      const destination = await resolveDirectory(target);
+      const supported = items.filter(
+        (entry) =>
+          (entry.type === 'file' || entry.type === 'directory') &&
+          entry.link_kind !== 'shortcut',
+      );
+      if (supported.length !== items.length) {
+        notify(t('crossNodeFilesOnly'), 'warning');
+      }
+      if (supported.length)
+        await manager.copy(source, node, destination, supported);
+    });
+  }
+  function promptLocalPaste(target: FileEntry) {
+    return fileOperation(async () => {
+      const destination = await resolveDirectory(target);
+      if (destination !== path) await load(destination);
+      if (path !== destination || loadFailure) return;
+      await tick();
+      scroller.querySelector('table')?.focus({ preventScroll: true });
+      notify(
+        t('localPasteHint').replace('{shortcut}', shortcutLabel('Mod+V')),
+        'info',
+      );
+    });
+  }
+  function listPaste(event: ClipboardEvent) {
+    const data = event.clipboardData;
+    if (!data || !path || !active || !node.online || operating) return;
+    const destination: FileEntry = { name: '', path, type: 'directory' };
+    const items = [...data.items].filter((item) => item.kind === 'file');
+    if (items.length || data.files.length) {
+      event.preventDefault();
+      upload(items, destination, [...data.files]);
+    } else if (
+      clipboard.entries.length &&
+      data.getData('text/plain') === clipboard.marker
+    ) {
+      event.preventDefault();
+      void pasteNodes(destination);
+    } else if (
+      data.types.includes('Files') ||
+      data
+        .getData('text/uri-list')
+        .split(/\r?\n/)
+        .some((uri) => uri.startsWith('file:'))
+    ) {
+      event.preventDefault();
+      notify(t('localPasteUnavailable'), 'warning');
+    }
   }
   async function transfer(items: FileEntry[], target: FileEntry, cut: boolean) {
     if (operating) return;
@@ -638,9 +706,9 @@
     );
   }
   function fileActions(items: FileEntry[], destination: FileEntry): Actions {
-    const actions: Actions = { searchFiles: () => void fileSearch.search() };
+    const actions: Actions = { search_files: () => void fileSearch.search() };
     if (visibleEntries.length)
-      actions.selectFiles = () => {
+      actions.select_files = () => {
         selection =
           selected.length === visibleEntries.length
             ? []
@@ -658,19 +726,24 @@
       actions.uploadFiles = () => uploadPicker.choose(path, 'files');
       actions.uploadFolder = () => uploadPicker.choose(path, 'folder');
     }
-    if (path && clipboard.nodeID === node.id && clipboard.entries.length)
-      actions.pasteFiles = () =>
-        void transfer([...clipboard.entries], destination, clipboard.cut);
+    if (path) {
+      actions.pasteLocal = () => void promptLocalPaste(destination);
+      if (
+        clipboard.entries.length &&
+        (!clipboard.cut || clipboard.nodeID === node.id)
+      )
+        actions.paste_files = () => void pasteNodes(destination);
+    }
     if (items.length) {
-      actions.cutFiles = () => setClipboard(true, items);
-      actions.copyFiles = () => setClipboard(false, items);
-      actions.copyPath = () => void copyPaths(items);
+      actions.cut_files = () => setClipboard(true, items);
+      actions.copy_files = () => setClipboard(false, items);
+      actions.copy_path = () => void copyPaths(items);
       actions.downloadFiles = () => download(items);
-      actions.deleteFiles = () => removeFiles(items);
+      actions.delete_files = () => removeFiles(items);
     }
     if (items.length === 1) {
       const entry = items[0];
-      actions.openFile = () => open(entry);
+      actions.open_file = () => open(entry);
       actions.renameFile = () =>
         (dialog = {
           kind: 'rename',
@@ -703,6 +776,13 @@
     },
   );
   function listKeydown(event: KeyboardEvent) {
+    // Let the browser deliver file handles in its native paste event.
+    if (
+      keystroke(event) === defaultShortcut('paste_files') &&
+      shortcut(browserSettings.shortcuts, 'paste_files') ===
+        defaultShortcut('paste_files')
+    )
+      return;
     if (
       !active ||
       (event.target as Element).closest('.file-sort, .file-status-row') ||
@@ -732,12 +812,10 @@
     else if (top + rowHeight > scroller.scrollTop + viewport)
       scroller.scrollTop = top + rowHeight - viewport;
   }
-  async function uploadOperation(
-    action: (signal: AbortSignal) => Promise<void>,
-  ) {
+  async function fileOperation(action: (signal: AbortSignal) => Promise<void>) {
     if (operating) return;
     const request = new AbortController();
-    uploadController = request;
+    operationController = request;
     operating = true;
     try {
       await action(request.signal);
@@ -746,7 +824,7 @@
       request.abort();
     } finally {
       operating = false;
-      uploadController = undefined;
+      operationController = undefined;
     }
   }
   async function startUpload(
@@ -784,7 +862,7 @@
     selection: () => UploadSelection | Promise<UploadSelection>,
   ) {
     if (uploadPlan) return;
-    return uploadOperation(async (signal) => {
+    return fileOperation(async (signal) => {
       const picked = await selection();
       if (!picked.files.length && !picked.directories.length) return;
       if (!picked.target) throw new Error(t('chooseDirectory'));
@@ -801,10 +879,14 @@
       else await startUpload(plan, policy === 'replace', signal);
     });
   }
-  function upload(items: DataTransferItem[], target: FileEntry) {
+  function upload(
+    items: DataTransferItem[],
+    target: FileEntry,
+    fileList: File[] = [],
+  ) {
     return prepareUpload(async () => {
       const [selected, destination] = await Promise.all([
-        droppedFiles(items),
+        droppedFiles(items, fileList),
         resolveDirectory(target),
       ]);
       return { ...selected, target: destination };
@@ -988,6 +1070,7 @@
         class="file-list-scroll"
         bind:this={scroller}
         bind:clientHeight={viewport}
+        onpaste={listPaste}
         onscroll={(event) => (scrollTop = event.currentTarget.scrollTop)}
         use:selectRows={{
           entries: visibleEntries,
@@ -1058,7 +1141,7 @@
     onchoose={(replace) => {
       const plan = uploadPlan!;
       uploadPlan = null;
-      void uploadOperation((signal) => startUpload(plan, replace, signal));
+      void fileOperation((signal) => startUpload(plan, replace, signal));
     }}
   />
 {/if}

@@ -47,7 +47,7 @@ func TestForwardMigrationPreservesNodesAndCommands(t *testing.T) {
 	if err := s.db.QueryRow("SELECT COUNT(*) FROM forwards").Scan(&rows); err != nil || rows != 0 {
 		t.Fatal("forward rows retained", rows, err)
 	}
-	list, err := s.forwards(true)
+	list, err := s.forwards(true, "")
 	if err != nil || len(list) != 0 {
 		t.Fatal(list, err)
 	}
@@ -104,7 +104,7 @@ func TestForwardNamedMigrationPreservesMappings(t *testing.T) {
 		t.Fatal(command, err)
 	}
 	var version int
-	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 5 {
+	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 6 {
 		t.Fatal(version, err)
 	}
 	got.Name = "renamed persistent service"

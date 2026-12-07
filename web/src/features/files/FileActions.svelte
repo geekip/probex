@@ -23,10 +23,11 @@
   let { actions }: { actions: Actions } = $props();
   const sections = [
     [
-      ['openFile', File, 'openFile'],
-      ['cutFiles', Scissors, 'cutFiles'],
-      ['copyFiles', Copy, 'copySelection'],
-      ['pasteFiles', ClipboardPaste, 'paste'],
+      ['open_file', File, 'openFile'],
+      ['cut_files', Scissors, 'cutFiles'],
+      ['copy_files', Copy, 'copySelection'],
+      ['paste_files', ClipboardPaste, 'paste'],
+      ['pasteLocal', ClipboardPaste, 'pasteLocalFiles'],
     ],
     [
       ['newFile', FilePlus, 'newFile'],
@@ -39,9 +40,9 @@
       ['renameFile', Pencil, 'rename'],
       ['editLink', PenLine, 'editLink'],
       ['managePermissions', Shield, 'managePermissions'],
-      ['copyPath', Link, 'copyPath'],
+      ['copy_path', Link, 'copyPath'],
       ['downloadFiles', Download, 'download'],
-      ['deleteFiles', Trash2, 'deleteFiles'],
+      ['delete_files', Trash2, 'deleteFiles'],
     ],
   ] satisfies [string, typeof File, Message][][];
 </script>
@@ -52,7 +53,7 @@
       {#if index}<ContextMenu.Separator class="menu-separator" />{/if}
       {#each section as [command, Icon, label] (command)}
         <ContextMenu.Item
-          class={command === 'deleteFiles' ? 'menu-item danger' : 'menu-item'}
+          class={command === 'delete_files' ? 'menu-item danger' : 'menu-item'}
           disabled={!actions[command]}
           onSelect={() => actions[command]?.()}
         >

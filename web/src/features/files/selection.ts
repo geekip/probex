@@ -62,6 +62,7 @@ export function selectRows(element: HTMLElement, options: SelectionOptions) {
         (event.target as Element).closest('button, thead, .file-status-row')
       )
         return false;
+      element.querySelector('table')?.focus({ preventScroll: true });
       origin = rowAt(event.clientY);
       retained =
         event.ctrlKey || event.metaKey || event.shiftKey

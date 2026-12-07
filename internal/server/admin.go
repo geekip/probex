@@ -61,6 +61,15 @@ func (s *Server) serveAdmin(parent context.Context, conn *protocol.NativeSession
 		if req.ID == "" || len(req.ID) > 128 {
 			return
 		}
+		if req.Method == "files.copy" {
+			streams.Go(func() {
+				result, err := s.copyForCLI(ctx, req)
+				if sendResult(req.ID, result, err, send) != nil {
+					conn.Close()
+				}
+			})
+			continue
+		}
 		if req.Method == "commands.exec" {
 			req.Method = "commands.start"
 			result, err := s.operation(req)

@@ -1,5 +1,16 @@
+export interface AgentCapabilities {
+  terminal: boolean;
+  command: boolean;
+  file_manager: boolean;
+  forward: boolean;
+}
+export function allows(node: Node, capability: keyof AgentCapabilities) {
+  return node.info.capabilities?.[capability] !== false;
+}
 export interface DeviceInfo {
+  capabilities?: AgentCapabilities;
   collected_at?: string;
+  agent_version?: string;
   hostname: string;
   os: string;
   platform: string;
@@ -32,7 +43,7 @@ export interface Node {
 }
 export interface Enrollment {
   node: Node;
-  key: string;
+  token: string;
   expires_at: string;
 }
 export type CommandStatus =

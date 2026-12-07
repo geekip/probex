@@ -4,7 +4,7 @@ import { posix, win32 } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { WebSocket } from 'ws';
 import { chinese, message as localized } from './language';
-import type { Node } from '@/features/nodes/types';
+import { allows, type Node } from '../src/features/nodes/types';
 import type { FileEntry } from '@/features/files/api';
 import { formatMode, parseMode } from '../src/features/files/permissions';
 import {
@@ -301,6 +301,12 @@ export function workspace(nodes: () => Node[]) {
   function transferNode(id: string) {
     const node = nodes().find((n) => n.id === id);
     if (!node) return transferError(404, 'not_found', 'node not found');
+    if (!allows(node, 'file_manager'))
+      return transferError(
+        403,
+        'permission_denied',
+        'file manager disabled by Agent configuration',
+      );
     if (!node.online) return transferError(409, 'node_offline', 'node offline');
     return node;
   }
@@ -369,6 +375,9 @@ export function workspace(nodes: () => Node[]) {
     req: {
       op: string;
       id?: string;
+      source_node?: string;
+      path?: string;
+      destination?: string;
       offset?: number;
       length?: number;
       upload?: {
@@ -387,6 +396,64 @@ export function workspace(nodes: () => Node[]) {
     const node = transferNode(nodeID),
       entries = tree(node),
       { path, absolute } = paths(node);
+    if (req.op === 'node.copy') {
+      const source = transferNode(req.source_node || '');
+      const sourceEntries = tree(source);
+      const sourcePath = paths(source).path;
+      const item = sourceEntries.get(req.path || '');
+      if (!item) throw errorOf('not_found', 'source not found');
+      const directory = req.destination || '';
+      if (entries.get(directory)?.entry.type !== 'directory')
+        throw errorOf('not_found', 'destination directory missing');
+      const folder = item.entry.type === 'directory';
+      const target = availableName(
+        entries,
+        path,
+        path.join(directory, item.entry.name),
+        folder,
+      );
+      const pending = new Map<string, Item>();
+      let size = 0;
+      for (const [key, child] of sourceEntries) {
+        if (
+          key !== item.entry.path &&
+          (!folder || !key.startsWith(item.entry.path + sourcePath.sep))
+        )
+          continue;
+        if (
+          (child.entry.type !== 'file' && child.entry.type !== 'directory') ||
+          child.link
+        )
+          throw errorOf(
+            'unsupported',
+            'only regular files and folders can be copied between nodes',
+          );
+        const parts = sourcePath
+          .relative(item.entry.path, key)
+          .split(sourcePath.sep)
+          .filter(Boolean);
+        if (
+          path === win32 &&
+          [item.entry.name, ...parts].some(
+            (name) => /[\\:<>|"\?*]/.test(name) || /[. ]$/.test(name),
+          )
+        )
+          throw errorOf('invalid_request', 'invalid destination filename');
+        const full = path.join(target, ...parts);
+        pending.set(full, {
+          entry: {
+            ...child.entry,
+            path: full,
+            name: path.basename(full),
+            link_kind: undefined,
+          },
+          bytes: Buffer.from(child.bytes),
+        });
+        size += child.entry.size || 0;
+      }
+      for (const [key, child] of pending) entries.set(key, child);
+      return { reply: { length: 0, size, path: target } };
+    }
     if (req.op === 'download.read') {
       const task = downloads.get(req.id || '');
       if (
@@ -547,6 +614,8 @@ export function workspace(nodes: () => Node[]) {
   ) {
     const node = nodes().find((n) => n.id === nodeID);
     if (!node?.online) throw errorOf('node_offline', 'node offline');
+    if (!allows(node, 'file_manager'))
+      throw mockError(403, 'file manager disabled by Agent configuration');
     const entries = tree(node);
     const { path, home, absolute } = paths(node);
     if (req.op === 'list') {
@@ -693,6 +762,8 @@ export function workspace(nodes: () => Node[]) {
   ) {
     const n = nodes().find((n) => n.id === nodeID);
     if (!n?.online) throw errorOf('node_offline', 'node offline');
+    if (!allows(n, 'file_manager'))
+      throw mockError(403, 'file manager disabled by Agent configuration');
     if (!req.path) throw errorOf('invalid_request', 'path is required');
     const { path, absolute } = paths(n),
       entries = tree(n),
@@ -916,17 +987,24 @@ export function workspace(nodes: () => Node[]) {
   ) {
     const withStatus = (
       mapping: typeof forwards extends Map<string, infer T> ? T : never,
-    ) => ({
-      ...mapping,
-      node_name: nodes().find((n) => n.id === mapping.node_id)?.name,
-      status: !nodes().find((n) => n.id === mapping.node_id)?.online
-        ? 'node_offline'
-        : mapping.target_port === 6661
-          ? 'target_error'
-          : 'ready',
-      error:
-        mapping.target_port === 6661 ? 'Mock: target connection refused' : '',
-    });
+    ) => {
+      const node = nodes().find((n) => n.id === mapping.node_id);
+      const status =
+        node && !allows(node, 'forward')
+          ? 'disabled'
+          : !node?.online
+            ? 'node_offline'
+            : mapping.target_port === 6661
+              ? 'target_error'
+              : 'ready';
+      return {
+        ...mapping,
+        node_name: node?.name,
+        status,
+        error:
+          status === 'target_error' ? 'Mock: target connection refused' : '',
+      };
+    };
     if (method === 'forwards.list') {
       return [...forwards.values()]
         .filter((f) => !nodeID || f.node_id === nodeID)
@@ -962,6 +1040,8 @@ export function workspace(nodes: () => Node[]) {
       if (!node || node.admission !== 'approved') {
         throw mockError(409, 'node not approved');
       }
+      if (!allows(node, 'forward'))
+        throw mockError(403, 'port forwarding disabled by Agent configuration');
       if (
         !['tcp', 'udp', 'tcp+udp'].includes(String(body.protocol)) ||
         !/^.+:\d+$/.test(String(body.listen_addr)) ||
@@ -1194,6 +1274,14 @@ export function workspace(nodes: () => Node[]) {
         : undefined;
       if (nodeRoute && (!node || !node.online)) {
         problem(409, 'node offline', 'node_unavailable');
+        return true;
+      }
+      if (node && !allows(node, 'file_manager')) {
+        problem(
+          403,
+          'file manager disabled by Agent configuration',
+          'permission_denied',
+        );
         return true;
       }
       if (!nodeRoute) {

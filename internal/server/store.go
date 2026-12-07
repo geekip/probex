@@ -47,9 +47,9 @@ func OpenStore(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	if exists != 0 && version == 0 || version != 0 && (version < 2 || version > 5) {
+	if exists != 0 && version == 0 || version != 0 && (version < 2 || version > 6) {
 		db.Close()
-		return nil, fmt.Errorf("unsupported database schema: use a new --db file; existing database was not changed")
+		return nil, fmt.Errorf("unsupported database schema: use a new db_file file; existing database was not changed")
 	}
 	migration := ""
 	if version == 3 {
@@ -75,10 +75,12 @@ INSERT INTO command_summaries(id,body)
 	SELECT c.id,json_set(c.body,'$.stdout',NULL,'$.stderr',NULL) FROM commands c
 	WHERE NOT EXISTS (SELECT 1 FROM command_summaries WHERE id=c.id);
 	CREATE TABLE IF NOT EXISTS enrollments(node_id INTEGER PRIMARY KEY REFERENCES nodes(id), token_hash TEXT NOT NULL, expires_at TEXT NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS enrollment_token ON enrollments(token_hash);
+CREATE TABLE IF NOT EXISTS registration_claims(request_hash TEXT PRIMARY KEY, node_id INTEGER UNIQUE REFERENCES nodes(id) ON DELETE SET NULL, salt TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS forwards(id INTEGER PRIMARY KEY AUTOINCREMENT, node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE, name TEXT NOT NULL DEFAULT '', protocol TEXT NOT NULL, listen_addr TEXT NOT NULL, target_host TEXT NOT NULL, target_port INTEGER NOT NULL, created_at TEXT NOT NULL, UNIQUE(protocol,listen_addr));
 ` + migration + `
 CREATE UNIQUE INDEX IF NOT EXISTS nodes_active_name ON nodes(name) WHERE id != 0 AND admission IN ('invited','review','approved');
-PRAGMA user_version=5;
+PRAGMA user_version=6;
 COMMIT;`)
 	if err != nil {
 		db.Close()
@@ -199,6 +201,12 @@ func persistNode(tx *sql.Tx, n *nodeRow, create bool) error {
 			return err
 		}
 		n.ID = strconv.FormatInt(id, 10)
+		if n.Name == "" {
+			n.Name, err = availableRegistrationName(tx, n.ID)
+			if err != nil {
+				return err
+			}
+		}
 	}
 	body, err := json.Marshal(n.Node)
 	if err != nil {
@@ -210,6 +218,20 @@ func persistNode(tx *sql.Tx, n *nodeRow, create bool) error {
 		return errNameExists
 	}
 	return err
+}
+
+// A pre-existing invitation or administrator rename may already use node-<id>.
+func availableRegistrationName(tx *sql.Tx, id string) (string, error) {
+	base := "node-" + id
+	name := base
+	for suffix := 2; ; suffix++ {
+		var used bool
+		err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM nodes WHERE name=? AND admission IN ('invited','review','approved'))`, name).Scan(&used)
+		if err != nil || !used {
+			return name, err
+		}
+		name = base + "-" + strconv.Itoa(suffix)
+	}
 }
 
 func expireKeys(tx *sql.Tx) error {
@@ -346,6 +368,25 @@ func (s *Store) changeNode(id string, change func(*sql.Tx, *nodeRow) error) (nod
 
 func (s *Store) updateNode(id string, update func(*protocol.Node)) error {
 	_, err := s.changeNode(id, func(_ *sql.Tx, n *nodeRow) error { update(&n.Node); return nil })
+	return err
+}
+
+// Telemetry only changes two fields of an approved node. A single update also
+// preserves independent changes such as an administrator renaming it.
+func (s *Store) saveNodeInfo(id string, info protocol.Info) error {
+	body, err := json.Marshal(info)
+	if err != nil {
+		return err
+	}
+	result, err := s.db.Exec(`UPDATE nodes SET body=json_set(body, '$.info', json(?), '$.last_seen', ?) WHERE id=? AND admission='approved'`,
+		string(body), time.Now().UTC().Format(timestampFormat), id)
+	if err != nil {
+		return err
+	}
+	rows, err := result.RowsAffected()
+	if rows == 0 && err == nil {
+		return sql.ErrNoRows
+	}
 	return err
 }
 

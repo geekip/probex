@@ -2,10 +2,7 @@ package server
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/x509"
-	"math/big"
+	"encoding/json"
 	"net"
 	"net/http/httptest"
 	"os"
@@ -80,58 +77,26 @@ func TestCopyDirectoryNameUsesResolvedSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Chdir(filepath.Join(work, "child"))
-	c := copyClient{node: protocol.Node{Info: protocol.Info{OS: "linux"}}}
-	source, exists, err := c.stat("..", false)
+	local := copyClient{}
+	c := copyClient{node: protocol.Node{ID: "1", Info: protocol.Info{OS: "linux"}}}
+	source, exists, err := local.stat("..")
 	if err != nil || !exists || source.Name != "source" || source.Path != work {
 		t.Fatalf("failed to resolve source: %+v, %v, %v", source, exists, err)
 	}
-	got, err := c.join("/backup", source.Name, true)
+	got, err := c.join("/backup", source.Name)
 	if err != nil || got != "/backup/source" {
 		t.Fatal(got, err)
 	}
 	for _, name := range []string{"", ".", "..", "dir/child"} {
-		for _, remote := range []bool{false, true} {
-			if _, err := c.join("/backup", name, remote); err == nil {
+		for _, endpoint := range []*copyClient{&local, &c} {
+			if _, err := endpoint.join("/backup", name); err == nil {
 				t.Fatalf("invalid segment %q accepted", name)
 			}
 		}
 	}
 	c.node.Info.OS = "windows"
-	if _, err := c.join(`C:\backup`, `dir\child`, true); err == nil {
+	if _, err := c.join(`C:\backup`, `dir\child`); err == nil {
 		t.Fatal("Windows path separator accepted in a basename")
-	}
-}
-
-func TestExportSelfSignedServerCertificateChecksTimeAndUsage(t *testing.T) {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now()
-	for _, test := range []struct {
-		name  string
-		end   time.Time
-		usage x509.ExtKeyUsage
-		ok    bool
-	}{
-		{"valid server", now.Add(time.Hour), x509.ExtKeyUsageServerAuth, true},
-		{"expired server", now.Add(-time.Minute), x509.ExtKeyUsageServerAuth, false},
-		{"client only", now.Add(time.Hour), x509.ExtKeyUsageClientAuth, false},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			cert := &x509.Certificate{
-				SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Hour), NotAfter: test.end,
-				ExtKeyUsage: []x509.ExtKeyUsage{test.usage},
-			}
-			der, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, priv)
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, err = exportCA([][]byte{der})
-			if (err == nil) != test.ok {
-				t.Fatalf("unexpected verification result: %v", err)
-			}
-		})
 	}
 }
 
@@ -162,10 +127,9 @@ func TestCLINoReplaceKeepsConcurrentDownload(t *testing.T) {
 }
 
 func TestManagementPortSurvivesConflictingSavedForward(t *testing.T) {
-	const childAddress = "PROBEX_TEST_MANAGEMENT_ADDRESS"
-	const childDB = "PROBEX_TEST_MANAGEMENT_DB"
-	if address := os.Getenv(childAddress); address != "" {
-		if err := Main([]string{"listen", address, "--password", "test", "--db", os.Getenv(childDB), "--config", filepath.Join(filepath.Dir(os.Getenv(childDB)), "config.json")}); err != nil {
+	const childConfig = "PROBEX_TEST_MANAGEMENT_CONFIG"
+	if path := os.Getenv(childConfig); path != "" {
+		if err := Main([]string{"--config", path}); err != nil {
 			t.Fatal(err)
 		}
 		return
@@ -194,7 +158,17 @@ func TestManagementPortSurvivesConflictingSavedForward(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestManagementPortSurvivesConflictingSavedForward$")
-	cmd.Env = append(os.Environ(), childAddress+"="+address, childDB+"="+db)
+	path := filepath.Join(filepath.Dir(db), "config.json")
+	config := defaultDiskConfig()
+	config.Listen, config.DB, config.Security.Password, config.Update.Enable = address, db, "test", false
+	data, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd.Env = append(os.Environ(), childConfig+"="+path)
 	output := make(chan string, 1)
 	go func() { data, _ := cmd.CombinedOutput(); output <- string(data) }()
 	ticker := time.NewTicker(20 * time.Millisecond)

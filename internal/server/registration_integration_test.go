@@ -14,11 +14,11 @@ import (
 	"time"
 )
 
-func candidate(f *fixture, id, key, name, want string) protocol.Message {
+func candidate(f *fixture, proof, name, want string) protocol.Message {
 	f.t.Helper()
 	ctx, cancel := context.WithTimeout(f.t.Context(), 3*time.Second)
 	defer cancel()
-	conn, err := protocol.DialNative(ctx, f.http.NativeURL, nil, protocol.NativeHello{Purpose: "register", NodeID: id, Key: key, Name: name, Info: &protocol.Info{}})
+	conn, err := f.http.dialAgent(ctx, protocol.NativeHello{Purpose: "register", RegistrationID: proof, Name: name, Info: &protocol.Info{}})
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -40,31 +40,59 @@ func candidate(f *fixture, id, key, name, want string) protocol.Message {
 func TestRegistrationApprovalGatesControlAndRejectionReleasesName(t *testing.T) {
 	f := newFixture(t, true)
 	key := protocol.RandomID()
-	reply := candidate(f, "", key, "request-node", "review")
+	reply := candidate(f, key, "", "review")
 	id := reply.ID
 	var n protocol.Node
 	f.rpc("nodes.get", id, "", nil, 200, &n)
-	if n.Admission != "review" || n.Status != "review" || n.JoinMode != "request" || n.JoinedAt != nil {
+	if n.Name != "node-"+id || n.Admission != "review" || n.Status != "review" || n.JoinMode != "request" || n.JoinedAt != nil {
 		t.Fatal(n)
 	}
-	if got := candidate(f, id, key, "request-node", "review"); got.ID != id {
+	if got := candidate(f, key, "request-node", "review"); got.ID != id {
 		t.Fatal("reconnected registration changed node ID", got.ID)
 	}
-	candidate(f, "", protocol.RandomID(), "request-node", "error")
-	candidate(f, id, protocol.RandomID(), "request-node", "error")
+	other := candidate(f, protocol.RandomID(), "request-node", "review")
+	if other.ID == id {
+		t.Fatal("independent requests shared a node")
+	}
+	var otherNode protocol.Node
+	f.rpc("nodes.get", other.ID, "", nil, 200, &otherNode)
+	if otherNode.Name != "node-"+other.ID {
+		t.Fatal("client supplied the display name", otherNode)
+	}
 	f.rpc("commands.start", id, "", map[string]any{"command": "id", "timeout_seconds": 5}, 409, nil)
 	f.rpc("nodes.reject", id, "", map[string]string{}, 200, &n)
 	if n.Status != "rejected" {
 		t.Fatal(n)
 	}
-	candidate(f, id, key, "request-node", "rejected")
+	candidate(f, key, "request-node", "rejected")
 	var invitation struct {
-		Node protocol.Node `json:"node"`
-		Key  string        `json:"key"`
+		Node  protocol.Node `json:"node"`
+		Token string        `json:"token"`
 	}
-	f.rpc("nodes.add", "", "", map[string]string{"name": "request-node"}, 200, &invitation)
+	f.rpc("nodes.add", "", "", map[string]string{"name": n.Name}, 200, &invitation)
 	f.rpc("nodes.approve", id, "", map[string]string{}, 409, nil)
 	f.rpc("nodes.approve", invitation.Node.ID, "", map[string]string{}, 409, nil)
+}
+
+func TestServerGeneratedNamePreservesAdministratorChoice(t *testing.T) {
+	f := newFixture(t, true)
+	f.rpc("nodes.add", "", "", map[string]string{"name": "node-2"}, 200, nil)
+	proof := protocol.RandomID()
+	reply := candidate(f, proof, "", "review")
+	var n protocol.Node
+	f.rpc("nodes.get", reply.ID, "", nil, 200, &n)
+	if n.ID != "2" || n.Name != "node-2-2" {
+		t.Fatal("conflicting name was not disambiguated", n)
+	}
+	f.rpc("nodes.approve", n.ID, "", nil, 200, nil)
+	f.rpc("nodes.rename", n.ID, "", map[string]string{"name": "renamed-by-admin"}, 200, nil)
+	if candidate(f, proof, "client-supplied", "approved").ID != n.ID {
+		t.Fatal("resumed registration changed ID")
+	}
+	f.rpc("nodes.get", n.ID, "", nil, 200, &n)
+	if n.Name != "renamed-by-admin" {
+		t.Fatal("client changed server name", n)
+	}
 }
 
 func TestPendingRegistrationReceivesDecision(t *testing.T) {
@@ -75,7 +103,7 @@ func TestPendingRegistrationReceivesDecision(t *testing.T) {
 			defer cancel()
 			key := protocol.RandomID()
 			const name = "request"
-			conn, err := protocol.DialNative(ctx, f.http.NativeURL, nil, protocol.NativeHello{Purpose: "register", Key: key, Name: name, Info: &protocol.Info{}})
+			conn, err := f.http.dialAgent(ctx, protocol.NativeHello{Purpose: "register", RegistrationID: key, Name: name, Info: &protocol.Info{}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -94,8 +122,14 @@ func TestPendingRegistrationReceivesDecision(t *testing.T) {
 			if err := session.ReadJSON(ctx, &result); err != nil || result.Type != "registration" || result.Admission != decision.admission || result.ID != pending.ID {
 				t.Fatalf("decision push: %+v, %v", result, err)
 			}
+			if (decision.admission == "approved") != (result.Token != "") || pending.Token != "" {
+				t.Fatal("approval must gate issuance")
+			}
 			if decision.action != "delete" {
-				candidate(f, pending.ID, key, name, decision.admission)
+				again := candidate(f, key, name, decision.admission)
+				if again.Token != result.Token {
+					t.Fatal("registration lost before confirmation must reissue the same token")
+				}
 			}
 		})
 	}
@@ -103,12 +137,13 @@ func TestPendingRegistrationReceivesDecision(t *testing.T) {
 
 func TestProactiveAgentWaitsThenJoinsAndRejoins(t *testing.T) {
 	f := newFixture(t, true)
-	start := func(rejoin bool) {
+	cfg := writeAgentConfig(t, f.state, f.http.AgentURL, "")
+	start := func() {
 		ctx, cancel := context.WithCancel(context.Background())
 		f.cancel = cancel
 		f.done = make(chan error, 1)
 		go func() {
-			f.done <- agent.Run(ctx, agent.Config{Server: f.http.NativeURL, Name: "requested", State: f.state, Rejoin: rejoin})
+			f.done <- agent.Run(ctx, cfg)
 		}()
 	}
 	waiting := func() protocol.Node {
@@ -117,7 +152,7 @@ func TestProactiveAgentWaitsThenJoinsAndRejoins(t *testing.T) {
 			var nodes []protocol.Node
 			f.rpc("nodes.list", "", "", nil, 200, &nodes)
 			for _, n := range nodes {
-				if n.Name == "requested" && n.Admission == "review" {
+				if n.Name == "node-"+n.ID && n.Admission == "review" {
 					return n
 				}
 			}
@@ -126,7 +161,7 @@ func TestProactiveAgentWaitsThenJoinsAndRejoins(t *testing.T) {
 		t.Fatal("request missing")
 		return protocol.Node{}
 	}
-	start(false)
+	start()
 	review := waiting()
 	if review.Online {
 		t.Fatal("review node connected")
@@ -143,12 +178,13 @@ func TestProactiveAgentWaitsThenJoinsAndRejoins(t *testing.T) {
 	f.stopAgent()
 	f.rpc("nodes.remove", first.ID, "", nil, 200, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	err := agent.Run(ctx, agent.Config{Server: f.http.NativeURL, State: f.state})
+	err := agent.Run(ctx, cfg)
 	cancel()
 	if err == nil {
 		t.Fatal("deleted identity reconnected")
 	}
-	start(true)
+	writeAgentConfig(t, f.state, f.http.AgentURL, "") // Request a fresh enrollment.
+	start()
 	second := waiting()
 	if second.ID == first.ID {
 		t.Fatal("rejoin reused revoked identity")
@@ -165,24 +201,22 @@ func TestDeletedNameRecreatedAndNewKeyReplacesSavedIdentity(t *testing.T) {
 	first := f.node()
 	f.stopAgent()
 	f.rpc("nodes.remove", first.ID, "", nil, 200, nil)
-	if err := os.Remove(f.state); err != nil {
-		t.Fatal(err)
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	err := agent.Run(ctx, agent.Config{Server: f.http.NativeURL, JoinKey: f.join, State: f.state})
+	err := agent.Run(ctx, agent.Config{ConfigPath: f.state})
 	cancel()
 	if err == nil {
-		t.Fatal("deleted key accepted after state removal")
+		t.Fatal("revoked token accepted")
 	}
 	var next struct {
-		Node protocol.Node `json:"node"`
-		Key  string        `json:"key"`
+		Node  protocol.Node `json:"node"`
+		Token string        `json:"token"`
 	}
 	f.rpc("nodes.add", "", "", map[string]string{"name": "test-node"}, 200, &next)
 	if next.Node.ID == first.ID {
 		t.Fatal("deleted record reused")
 	}
-	f.join = next.Key
+	f.join = next.Token
+	writeAgentConfig(t, f.state, f.http.AgentURL, f.join)
 	f.startAgent()
 	if got := f.node(); got.ID != next.Node.ID {
 		t.Fatal("new key did not replace saved identity", got)
@@ -226,13 +260,36 @@ func TestNewServerInvitationWithSameNumericIDReplacesIdentity(t *testing.T) {
 	}
 	second := newFixture(t, false)
 	second.state = first.state
+	var invited struct{ Token string }
+	second.rpc("nodes.add", "", "", map[string]string{"name": "test-node"}, 200, &invited)
+	second.join = invited.Token
+	updated, err := json.Marshal(map[string]string{"server": second.http.AgentURL, "token": invited.Token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(second.state, updated, 0600); err != nil {
+		t.Fatal(err)
+	}
 	second.startAgent()
 	current := second.node()
 	if old.ID != "1" || current.ID != "1" {
 		t.Fatal(old.ID, current.ID)
 	}
 	after, err := os.ReadFile(second.state)
-	if err != nil || bytes.Equal(before, after) {
-		t.Fatal("new invitation retained wrong server credentials", err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeKey := func(data []byte) string {
+		t.Helper()
+		var config struct {
+			Token string
+		}
+		if err := json.Unmarshal(data, &config); err != nil || config.Token == "" {
+			t.Fatal("missing saved Agent credential", err)
+		}
+		return config.Token
+	}
+	if nodeKey(before) == nodeKey(after) {
+		t.Fatal("new invitation retained the previous server credential")
 	}
 }

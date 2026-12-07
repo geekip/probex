@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { allows } from '../src/features/nodes/types';
 import shortcutDefaults from '../assets/shortcut-defaults.json';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -20,36 +21,48 @@ import {
   type SettingsPatch,
 } from '../src/app/settings/model';
 
+const settingsFields = {
+  ...globalDefaults,
+  browser: { ...globalDefaults.browser, shortcuts: shortcutDefaults },
+};
+
+function checkFields(input: unknown, schema: Record<string, unknown>) {
+  if (!input || typeof input !== 'object' || Array.isArray(input))
+    throw mockError(400, 'expected a settings object', 'invalid_params');
+  for (const [key, value] of Object.entries(input)) {
+    if (!Object.hasOwn(schema, key))
+      throw mockError(400, `unknown field "${key}"`, 'invalid_params');
+    const group = schema[key];
+    if (group && typeof group === 'object' && !Array.isArray(group))
+      checkFields(value, group as Record<string, unknown>);
+  }
+}
+
 function mergeSettings(
   base: GlobalSettings,
-  patch?: SettingsPatch,
+  patch: SettingsPatch = {},
 ): GlobalSettings {
   return {
     browser: {
-      editor: { ...base.browser.editor, ...patch?.browser?.editor },
-      terminal: {
-        ...base.browser.terminal,
-        ...Object.fromEntries(
-          Object.entries(patch?.browser?.terminal ?? {}).filter(([key]) =>
-            Object.hasOwn(globalDefaults.browser.terminal, key),
-          ),
-        ),
-      },
-      files: { ...base.browser.files, ...patch?.browser?.files },
-      transfers: { ...base.browser.transfers, ...patch?.browser?.transfers },
+      title:
+        (patch.browser?.title ?? base.browser.title).trim() ||
+        globalDefaults.browser.title,
+      editor: { ...base.browser.editor, ...patch.browser?.editor },
+      terminal: { ...base.browser.terminal, ...patch.browser?.terminal },
+      files: { ...base.browser.files, ...patch.browser?.files },
+      transfers: { ...base.browser.transfers, ...patch.browser?.transfers },
       shortcuts: Object.fromEntries(
         Object.entries(
-          patch?.browser?.shortcuts ?? base.browser.shortcuts,
+          patch.browser?.shortcuts ?? base.browser.shortcuts,
         ).filter(
           ([id, value]) =>
-            Object.hasOwn(shortcutDefaults, id) &&
             value !== shortcutDefaults[id as keyof typeof shortcutDefaults] &&
             !value.includes(' '),
         ),
       ),
     },
-    agent: { ...base.agent, ...patch?.agent },
-    server: { ...base.server, ...patch?.server },
+    agent: { ...base.agent, ...patch.agent },
+    server: { ...base.server, ...patch.server },
   };
 }
 
@@ -76,15 +89,20 @@ export function mockPlugin(): Plugin {
   const configPath = process.env.PROBEX_MOCK_CONFIG;
   const stored: {
     password?: string;
-    twoFactor?: boolean;
+    two_factor?: boolean;
     settings?: SettingsPatch;
   } =
     configPath && existsSync(configPath)
       ? JSON.parse(readFileSync(configPath, 'utf8').trim() || '{}')
       : {};
+  checkFields(stored, {
+    password: '',
+    two_factor: false,
+    settings: settingsFields,
+  });
   let config = {
     password: stored.password || 'mock',
-    twoFactor: stored.twoFactor ?? false,
+    two_factor: stored.two_factor ?? false,
     settings: mergeSettings(globalDefaults, stored.settings),
   };
   function saveConfig(next: typeof config) {
@@ -93,7 +111,7 @@ export function mockPlugin(): Plugin {
       const overrides = settingsDelta(next.settings, globalDefaults);
       const stored = {
         password: next.password,
-        twoFactor: next.twoFactor || undefined,
+        two_factor: next.two_factor || undefined,
         settings: Object.keys(overrides).length ? overrides : undefined,
       };
       writeFileSync(temp, JSON.stringify(stored, null, 2) + '\n', {
@@ -213,13 +231,25 @@ export function mockPlugin(): Plugin {
   return {
     name: 'probex-mock',
     apply: 'serve',
-    transformIndexHtml: () => [
-      {
-        tag: 'script',
-        attrs: { type: 'module', src: '/mock/controls.ts' },
-        injectTo: 'head',
-      },
-    ],
+    transformIndexHtml(html) {
+      const title = config.settings.browser.title
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;');
+      return {
+        html: html.replace(
+          '<title>Probex</title>',
+          () => `<title>${title}</title>`,
+        ),
+        tags: [
+          {
+            tag: 'script',
+            attrs: { type: 'module', src: '/mock/controls.ts' },
+            injectTo: 'head',
+          },
+        ],
+      };
+    },
     configureServer(server) {
       function manage(
         method: string,
@@ -230,7 +260,7 @@ export function mockPlugin(): Plugin {
       ) {
         if (method === 'security.get')
           return {
-            twoFactor: config.twoFactor,
+            twoFactor: config.two_factor,
             protected: true,
             passwordManaged: true,
           };
@@ -270,13 +300,14 @@ export function mockPlugin(): Plugin {
             );
           saveConfig({
             ...config,
-            twoFactor: method === 'security.2fa.enable',
+            two_factor: method === 'security.2fa.enable',
           });
           challenges.clear();
-          return { twoFactor: config.twoFactor };
+          return { twoFactor: config.two_factor };
         }
         if (method === 'settings.get') return config.settings;
         if (method === 'settings.update' || method === 'settings.reset') {
+          if (method === 'settings.update') checkFields(body, settingsFields);
           saveConfig({
             ...config,
             settings:
@@ -370,20 +401,9 @@ export function mockPlugin(): Plugin {
           node.status = 'pending';
           const expires_at = new Date(Date.now() + 86400_000).toISOString();
           node.key_expires_at = expires_at;
-          const key =
-            'px1_' +
-            Buffer.from(
-              JSON.stringify({
-                v: 1,
-                port: server.config.server.port,
-                node_id: node.id,
-                name: node.name,
-                token: randomBytes(32).toString('hex'),
-                expires_at,
-              }),
-            ).toString('base64url');
+          const token = randomBytes(32).toString('hex');
           files.publish({ topic: 'nodes' }, node.id);
-          return { node, key, expires_at };
+          return { node, token, expires_at };
         }
         if (!node) {
           throw mockError(404, 'not found', 'not_found');
@@ -461,6 +481,8 @@ export function mockPlugin(): Plugin {
             .map((c) => ({ ...c, stdout: null, stderr: null }));
         }
         if (method === 'commands.start') {
+          if (!allows(node, 'command'))
+            throw mockError(403, 'command disabled by Agent configuration');
           if (!node.online || busy.has(node.id)) {
             throw mockError(409, 'node offline or busy', 'node_busy');
           }
@@ -544,6 +566,7 @@ export function mockPlugin(): Plugin {
                   if (
                     type !== 'terminal.open' ||
                     !node?.online ||
+                    !allows(node, 'terminal') ||
                     (terminalSlots.get(node.id) || 0) >= 8
                   ) {
                     stream.send(
@@ -636,7 +659,9 @@ export function mockPlugin(): Plugin {
         const node = data.nodes.find((n) => n.id === match[1]);
         const status = !authenticated(req)
           ? 401
-          : !node?.online || (terminalSlots.get(node.id) || 0) >= 8
+          : !node?.online ||
+              !allows(node, 'terminal') ||
+              (terminalSlots.get(node.id) || 0) >= 8
             ? 409
             : 101;
         if (status !== 101) {
@@ -687,6 +712,7 @@ export function mockPlugin(): Plugin {
           );
         if (
           !(webRoute && req.method === 'POST') &&
+          !(url.pathname === '/api/session' && req.method === 'GET') &&
           !(attachment && ['GET', 'HEAD'].includes(req.method!))
         ) {
           problem(404, 'not found', 'not_found');
@@ -720,6 +746,10 @@ export function mockPlugin(): Plugin {
           }
           const path = url.pathname.slice(5),
             method = req.method;
+          if (path === 'session') {
+            json(res, 200, { authenticated: authenticated(req) });
+            return;
+          }
           if (path === 'login' && method === 'POST') {
             if (typeof body.challenge === 'string') {
               const challenge = challenges.get(body.challenge);
@@ -742,7 +772,7 @@ export function mockPlugin(): Plugin {
             } else if (body.password !== config.password) {
               problem(401, 'invalid password');
               return;
-            } else if (config.twoFactor) {
+            } else if (config.two_factor) {
               revoke(sessionOf(req));
               json(res, 200, { challenge: loginChallenge() });
               return;
@@ -753,7 +783,7 @@ export function mockPlugin(): Plugin {
               session,
               setTimeout(
                 () => revoke(session),
-                config.settings.server.sessionHours * 3600_000,
+                config.settings.server.session_hours * 3600_000,
               ),
             );
             res.setHeader(

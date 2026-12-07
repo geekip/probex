@@ -8,6 +8,7 @@ import (
 	"encoding/base32"
 	"encoding/binary"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -28,8 +29,8 @@ const (
 var totpEncoding = base32.StdEncoding.WithPadding(base32.NoPadding)
 
 type totpConfig struct {
-	Secret   string `json:"secret"`
-	LastStep int64  `json:"lastStep"`
+	Secret   string `json:"2fa_secret"`
+	LastStep int64  `json:"2fa_last_step"`
 }
 
 func (factor totpConfig) valid() bool {
@@ -69,26 +70,19 @@ type securityStatus struct {
 	PasswordManaged bool `json:"passwordManaged"`
 }
 
-func protectedAuthRequest(r *http.Request) bool {
-	if secureRequest(r) {
+func (s *Server) protectedAuthRequest(r *http.Request) bool {
+	if s.secureRequest(r) {
 		return true
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	return err == nil && net.ParseIP(host).IsLoopback() && localManagement("http://"+r.Host)
 }
 
-func (s *Server) activePassword(stored string) string {
-	if s.config.passwordOverride {
-		return s.config.Password
-	}
-	return stored
-}
-
 func (s *Server) trackNativeAdmin(conn *protocol.NativeSession, password string) bool {
 	s.auth.mu.Lock()
 	defer s.auth.mu.Unlock()
 	stored, _ := s.settings.credentials()
-	if !equal(password, s.activePassword(stored)) {
+	if !equal(password, stored) {
 		return false
 	}
 	s.auth.native[conn] = struct{}{}
@@ -138,9 +132,13 @@ type loginRequest struct {
 }
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("Origin") != "" && !sameOrigin(r) {
-		problem(w, r, 403, "origin rejected")
-		return
+	if r.Header.Get("Origin") != "" {
+		if reason := s.originRejection(r); reason != "" {
+			log.Printf("login origin rejected: reason=%s peer=%q tls=%t forwarded_https=%t",
+				reason, r.RemoteAddr, r.TLS != nil, r.Header.Get("X-Forwarded-Proto") == "https")
+			problem(w, r, 403, "origin rejected")
+			return
+		}
 	}
 	var body loginRequest
 	if !decode(w, r, &body) {
@@ -165,7 +163,7 @@ func (s *Server) authenticateBrowser(r *http.Request, body loginRequest) (string
 	defer s.auth.mu.Unlock()
 	password, factor := s.settings.credentials()
 	now := time.Now()
-	if factor.Secret != "" && !protectedAuthRequest(r) {
+	if factor.Secret != "" && !s.protectedAuthRequest(r) {
 		return "", nil, operationError(403, "security_transport", "security settings and two-step login require HTTPS or localhost")
 	}
 	if body.Challenge != "" {
@@ -183,7 +181,7 @@ func (s *Server) authenticateBrowser(r *http.Request, body loginRequest) (string
 		}
 		delete(s.auth.challenges, body.Challenge)
 	} else {
-		status := s.acceptLogin(r.RemoteAddr, equal(body.Password, s.activePassword(password)))
+		status := s.acceptLogin(r.RemoteAddr, equal(body.Password, password))
 		switch status {
 		case http.StatusTooManyRequests:
 			return "", nil, operationError(status, "", "too many login attempts")
@@ -218,7 +216,7 @@ func (s *Server) securityOperation(owner *fileOwner, req rpcRequest) (any, error
 	status := securityStatus{
 		TwoFactor:       factor.Secret != "",
 		Protected:       owner.protected,
-		PasswordManaged: !s.config.passwordOverride,
+		PasswordManaged: true,
 	}
 	if req.Method == "security.get" {
 		return status, nil
@@ -252,11 +250,7 @@ func (s *Server) securityOperation(owner *fileOwner, req rpcRequest) (any, error
 		if err := req.decode(&input); err != nil {
 			return nil, err
 		}
-		changePassword := req.Method == "security.password.update"
-		if changePassword && !status.PasswordManaged {
-			return nil, operationError(409, "password_external", "the management password is supplied at startup")
-		}
-		switch s.acceptLogin(owner.remote, equal(input.CurrentPassword, s.activePassword(password))) {
+		switch s.acceptLogin(owner.remote, equal(input.CurrentPassword, password)) {
 		case http.StatusTooManyRequests:
 			return nil, operationError(429, "", "too many login attempts")
 		case http.StatusUnauthorized:
@@ -301,7 +295,7 @@ func (s *Server) securityOperation(owner *fileOwner, req rpcRequest) (any, error
 		s.auth.failures = loginFailures{}
 		clear(s.auth.challenges)
 		s.revokeOtherBrowserSessions(owner.session)
-		if changePassword {
+		if req.Method == "security.password.update" {
 			for conn := range s.auth.native {
 				conn.Close()
 			}

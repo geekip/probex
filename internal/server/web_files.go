@@ -162,7 +162,7 @@ func (s *Server) serveWebFile(ctx context.Context, cancel context.CancelFunc, ow
 		return
 	}
 	switch req.Op {
-	case "download.read", "list", "stat", "resolve", "link.get", "link.create", "link.edit", "permissions.get", "permissions.set", "create", "mkdir", "rename", "copy", "remove", "batch", "text.read", "text.preview", "text.save", "text.create", "name.available", "upload.begin", "upload.write", "upload.commit", "upload.cancel", "upload.status":
+	case "node.copy", "download.read", "list", "stat", "resolve", "link.get", "link.create", "link.edit", "permissions.get", "permissions.set", "create", "mkdir", "rename", "copy", "remove", "batch", "text.read", "text.preview", "text.save", "text.create", "name.available", "upload.begin", "upload.write", "upload.commit", "upload.cancel", "upload.status":
 	default:
 		pipe.problem(400, "invalid_request", "unsupported browser file operation")
 		return
@@ -171,13 +171,13 @@ func (s *Server) serveWebFile(ctx context.Context, cancel context.CancelFunc, ow
 		pipe.problem(413, "text_too_large", "text save exceeds the UTF-8 input limit")
 		return
 	}
-	s.mu.Lock()
-	peer := s.peers[node]
-	s.mu.Unlock()
-	if peer == nil {
-		pipe.problem(409, "node_offline", "node offline")
+	peer, finish, err := s.beginFileTask(node, nil)
+	if err != nil {
+		f := classifyError(err)
+		pipe.problem(f.Status, f.Code, f.Message)
 		return
 	}
+	defer finish()
 	stopPeer := context.AfterFunc(peer.ctx, cancel)
 	defer stopPeer()
 	if req.Op == "upload.write" && (req.Length < 0 || req.Length > files.UploadChunk) {
@@ -207,10 +207,22 @@ func (s *Server) serveWebFile(ctx context.Context, cancel context.CancelFunc, ow
 	s.filesMu.Unlock()
 	var reply files.Reply
 	var body io.ReadCloser
-	var err error
 	switch req.Op {
+	case "node.copy":
+		reply, err = s.copyNodeFile(ctx, node, peer, req, "", false)
+		body = http.NoBody
+		var failure *files.Failure
+		var problem *rpcError
+		switch {
+		case errors.As(err, &failure):
+			pipe.reply("start", files.Reply{Failure: failure})
+			return
+		case errors.As(err, &problem):
+			pipe.problem(problem.Status, problem.Code, problem.Message)
+			return
+		}
 	case "text.preview":
-		reply, body, err = s.callFile(ctx, node, files.Request{
+		reply, body, err = s.callFile(ctx, node, peer, files.Request{
 			Op: "read", Path: req.Path, Owner: req.Owner, Length: files.TextReadLimit,
 		}, nil)
 	case "download.read":
@@ -221,13 +233,28 @@ func (s *Server) serveWebFile(ctx context.Context, cancel context.CancelFunc, ow
 			return
 		}
 	default:
-		reply, body, err = s.callFile(ctx, node, req, &pipe)
+		reply, body, err = s.callFile(ctx, node, peer, req, &pipe)
 	}
 	if err != nil {
 		pipe.problem(502, "node_unavailable", err.Error())
 		return
 	}
 	defer body.Close()
+	if reply.Failure == nil && reply.Upload != nil {
+		s.mu.Lock()
+		switch req.Op {
+		case "upload.begin":
+			if owner.ctx.Err() == nil {
+				if peer.uploadOwners == nil {
+					peer.uploadOwners = make(map[string]string)
+				}
+				peer.uploadOwners[reply.Upload.ID] = owner.id
+			}
+		case "upload.commit", "upload.cancel":
+			delete(peer.uploadOwners, req.ID)
+		}
+		s.mu.Unlock()
+	}
 	if err := pipe.reply("start", reply); err != nil || reply.Failure != nil {
 		return
 	}

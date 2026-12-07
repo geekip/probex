@@ -2,192 +2,75 @@ package agent
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net"
-	"os"
+	"net/http"
 	"probex/internal/files"
 	"probex/internal/protocol"
+	"probex/internal/release"
 	"sync"
 	"time"
 )
 
 type Config struct {
-	Server, Name, State, CA  string
-	JoinKey, EnrollmentToken string
-	Rejoin                   bool
+	ConfigPath, Server, Token string
+	UpdateDisabled            bool
+	TerminalDisabled          bool
+	CommandDisabled           bool
+	FileManagerDisabled       bool
+	ForwardDisabled           bool
+	registrationID, localName string
+	registrationConfig        *diskConfig
+	skipTLSVerify             bool
+	caPEM                     []byte
 }
-type identity struct {
-	ID         string `json:"id"`
-	Mode       string `json:"join_mode"`
-	Invitation string `json:"invitation,omitempty"`
-	Key        string `json:"key"`
-	Name       string `json:"name,omitempty"`
-	CA         string `json:"ca_pem,omitempty"`
-	Enrolled   bool   `json:"enrolled"`
-}
+
 type permanentError struct{ err error }
 
 func (e *permanentError) Error() string { return e.err.Error() }
 func (e *permanentError) Unwrap() error { return e.err }
 
-func loadIdentity(path, assignedID, name, ca, invitation string, rejoin bool) (identity, error) {
-	var id identity
-	data, err := os.ReadFile(path)
-	exists := err == nil
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return id, err
-	}
-	if exists {
-		if err = json.Unmarshal(data, &id); err != nil {
-			return id, err
-		}
-		for _, value := range []string{id.Key} {
-			b, e := hex.DecodeString(value)
-			if e != nil || len(b) != 32 {
-				return id, fmt.Errorf("invalid identity file")
-			}
-		}
-		if !rejoin && assignedID == "" && id.ID != "" && !protocol.ValidNodeID(id.ID) {
-			return id, fmt.Errorf("invalid node ID; use a new identity file")
-		}
-		if id.Mode != "key" && id.Mode != "request" && !rejoin && assignedID == "" {
-			return id, fmt.Errorf("invalid identity format; use --rejoin or a new join key")
-		}
-		if name == "" {
-			name = id.Name
-		}
-		if ca == "" {
-			ca = id.CA
-		}
-		if assignedID != "" && (assignedID != id.ID || invitation != id.Invitation) {
-			rejoin = true
-		}
-		if !rejoin {
-			if assignedID == "" && name != id.Name {
-				return id, fmt.Errorf("node name differs from saved identity; use --rejoin for a new registration")
-			}
-			if assignedID != "" {
-				next := id
-				next.Mode, next.Name, next.CA = "key", name, ca
-				if next != id {
-					if err := saveIdentity(path, next); err != nil {
-						return id, err
-					}
-					id = next
-				}
-			}
-			return id, nil
-		}
-	}
-	if name == "" {
-		return id, fmt.Errorf("first connection requires --key or --name")
-	}
-	id = identity{ID: assignedID, Key: protocol.RandomID(), Name: name, CA: ca, Mode: "key", Invitation: invitation}
-	if id.ID == "" {
-		id.Mode = "request"
-	}
-	if exists {
-		return id, saveIdentity(path, id)
-	}
-	data, err = json.Marshal(id)
-	if err != nil {
-		return id, err
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return id, err
-	}
-	_, err = f.Write(data)
-	closeErr := f.Close()
-	if err != nil {
-		return id, err
-	}
-	return id, closeErr
-}
-
 func Run(ctx context.Context, c Config) error {
-	if c.Server == "" || c.State == "" {
-		return fmt.Errorf("explicit --server and state path required")
-	}
-	if _, err := protocol.ParseNativeEndpoint(c.Server); err != nil {
-		return err
-	}
-	var assignedID, ca string
-	if c.JoinKey != "" {
-		join, err := protocol.DecodeEnrollment(c.JoinKey)
-		if err != nil {
-			return fmt.Errorf("join key is invalid; copy the complete current key from the administrator: %w", err)
-		}
-		if c.Name != "" && c.Name != join.Name {
-			return fmt.Errorf("--name differs from join key")
-		}
-		assignedID, c.Name, c.EnrollmentToken, ca = join.NodeID, join.Name, join.Token, join.CA
-	}
-	if c.CA != "" {
-		data, err := os.ReadFile(c.CA)
-		if err != nil {
-			return fmt.Errorf("read CA file %s: %w", c.CA, err)
-		}
-		ca = string(data)
-		if ca == "" {
-			return fmt.Errorf("CA file %s is empty; provide a PEM CA certificate", c.CA)
-		}
-	}
-	invitation := ""
-	if c.EnrollmentToken != "" {
-		digest := sha256.Sum256([]byte(c.EnrollmentToken))
-		invitation = hex.EncodeToString(digest[:])
-	}
-	id, err := loadIdentity(c.State, assignedID, c.Name, ca, invitation, c.Rejoin)
-	if err != nil {
-		return fmt.Errorf("identity: %w", err)
-	}
-	if c.Name == "" {
-		c.Name = id.Name
-	}
-	if c.Name == "" {
-		return fmt.Errorf("node name required in the saved identity")
-	}
-	if ca == "" {
-		ca = id.CA
-	}
-	id.Name, id.CA = c.Name, ca
-	if id.Enrolled {
-		c.EnrollmentToken = ""
-	}
-	dial, err := protocol.NewNativeDialer(c.Server, []byte(ca))
+	var err error
+	c, err = c.prepare()
 	if err != nil {
 		return err
 	}
-	return run(ctx, c, id, dial, ca != "")
+	dial, err := protocol.NewAgentDialer(c.Server, c.caPEM, c.skipTLSVerify)
+	if err != nil {
+		return fmt.Errorf("configure Agent TLS (ca_file): %w", err)
+	}
+	return run(ctx, c, "", dial)
 }
 
-// RunLocal serves the built-in node on the server's private in-memory transport.
-func RunLocal(ctx context.Context, name string, dial func(context.Context, protocol.NativeHello) (net.Conn, error)) error {
-	return run(ctx, Config{Name: name}, identity{ID: protocol.LocalNodeID, Enrolled: true}, dial, false)
+// RunLocal serves the built-in node over the server's private in-memory connection.
+func RunLocal(ctx context.Context, name string, c Config, dial func(context.Context, protocol.NativeHello) (net.Conn, error)) error {
+	c.localName = name
+	return run(ctx, c, protocol.LocalNodeID, dial)
 }
 
 type nativeDial func(context.Context, protocol.NativeHello) (net.Conn, error)
 
-func run(ctx context.Context, c Config, id identity, dial nativeDial, hasCA bool) error {
+func run(ctx context.Context, c Config, nodeID string, dial nativeDial) error {
 	var err error
 	delay := time.Second
+	hostInfo := c.collectHostInfo(ctx)
 	for {
 		var welcomed bool
-		if !id.Enrolled && id.Mode == "request" {
-			err = awaitApproval(ctx, c, &id, dial)
+		if c.registrationID != "" {
+			err = awaitApproval(ctx, &c, hostInfo, dial)
 			if err == nil && ctx.Err() == nil {
 				delay = time.Second
 				continue
 			}
 		} else {
-			welcomed, err = connect(ctx, c, id, dial)
+			welcomed, err = connect(ctx, c, hostInfo, nodeID, dial)
+		}
+		if errors.Is(err, release.ErrRestart) {
+			return err
 		}
 		if ctx.Err() != nil {
 			return nil
@@ -195,8 +78,8 @@ func run(ctx context.Context, c Config, id identity, dial nativeDial, hasCA bool
 		var certificate *tls.CertificateVerificationError
 		var record tls.RecordHeaderError
 		var alert *net.OpError
-		if errors.As(err, &certificate) || errors.As(err, &record) || errors.Is(err, protocol.ErrNativeALPN) || (errors.As(err, &alert) && alert.Op == "remote error") {
-			return connectionError(err, hasCA)
+		if errors.As(err, &certificate) || errors.As(err, &record) || errors.Is(err, http.ErrSchemeMismatch) || errors.Is(err, protocol.ErrAgentUpgrade) || errors.Is(err, protocol.ErrNativeALPN) || (errors.As(err, &alert) && alert.Op == "remote error") {
+			return connectionError(err)
 		}
 		var permanent *permanentError
 		if errors.As(err, &permanent) {
@@ -204,10 +87,8 @@ func run(ctx context.Context, c Config, id identity, dial nativeDial, hasCA bool
 		}
 		if welcomed {
 			delay = time.Second
-			c.EnrollmentToken = ""
-			id.Enrolled = true
 		}
-		log.Printf("connection lost: %v; reconnect in %s", connectionError(err, hasCA), delay)
+		log.Printf("connection lost: %v; reconnect in %s", connectionError(err), delay)
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
@@ -223,23 +104,28 @@ func run(ctx context.Context, c Config, id identity, dial nativeDial, hasCA bool
 }
 
 type session struct {
-	fileMu      sync.Mutex
-	fileService *files.Service
-	streams     map[string]context.CancelFunc
-	identity    identity
-	ctx         context.Context
-	dial        nativeDial
-	conn        *protocol.NativeSession
-	commandBusy chan struct{}
-	wg          sync.WaitGroup
-	mu          sync.Mutex
-	terminals   map[string]*terminalSession
+	updateTarget        string // Empty for built-in nodes and when updates are disabled.
+	updating, installed bool
+	stop                context.CancelFunc
+	fileMu              sync.Mutex
+	fileService         *files.Service
+	streams             map[string]context.CancelFunc // nil after stream_close, until the worker exits
+	streamWorkers       sync.WaitGroup                // non-release streams, drained before installation
+	nodeID, token       string
+	capabilities        *protocol.AgentCapabilities
+	ctx                 context.Context
+	dial                nativeDial
+	conn                *protocol.NativeSession
+	commandBusy         chan struct{}
+	wg                  sync.WaitGroup
+	mu                  sync.Mutex
+	terminals           map[string]*terminalSession
 }
 
-func connect(parent context.Context, c Config, id identity, dial nativeDial) (bool, error) {
-	info := Collect(parent)
+func connect(parent context.Context, c Config, hostInfo protocol.Info, nodeID string, dial nativeDial) (welcomed bool, result error) {
+	info := c.helloInfo(parent, hostInfo)
 	setup, finish := context.WithTimeout(parent, 10*time.Second)
-	raw, err := dial(setup, protocol.NativeHello{Purpose: "agent", NodeID: id.ID, Name: c.Name, Key: id.Key, EnrollmentToken: c.EnrollmentToken, Info: &info})
+	raw, err := dial(setup, protocol.NativeHello{Purpose: "agent", NodeID: nodeID, Name: c.localName, Token: c.Token, Info: &info})
 	if err != nil {
 		finish()
 		return false, err
@@ -255,28 +141,32 @@ func connect(parent context.Context, c Config, id identity, dial nativeDial) (bo
 	if welcome.Type == "error" {
 		return false, nativeFailure(welcome)
 	}
-	if welcome.Type != "welcome" || welcome.Version != protocol.NativeWireVersion || welcome.ID != id.ID {
+	if welcome.Type != "welcome" || welcome.Version != protocol.NativeWireVersion || (nodeID == "" && !protocol.ValidNodeID(welcome.ID) || nodeID != "" && welcome.ID != nodeID) {
 		return false, &permanentError{fmt.Errorf("invalid server welcome for requested node")}
 	}
 	ctx, stop := context.WithCancel(parent)
-	s := &session{ctx: ctx, conn: conn, commandBusy: make(chan struct{}, 1), streams: map[string]context.CancelFunc{}, terminals: map[string]*terminalSession{}, dial: dial, identity: id}
+	s := &session{
+		ctx: ctx, stop: stop, conn: conn, dial: dial, nodeID: welcome.ID, token: c.Token,
+		commandBusy: make(chan struct{}, 1), streams: map[string]context.CancelFunc{},
+		terminals: map[string]*terminalSession{}, capabilities: info.Capabilities,
+	}
+	if info.InstallUpdates {
+		s.updateTarget = info.UpdateTarget
+	}
 	defer func() {
 		stop()
 		conn.Close()
 		s.wg.Wait()
+		if s.installed {
+			result = release.ErrRestart
+		}
 		if s.fileService != nil {
 			if err := s.fileService.Close(); err != nil {
 				log.Printf("close file service: %v", err)
 			}
 		}
 	}()
-	if !id.Enrolled {
-		id.Enrolled = true
-		if err := saveIdentity(c.State, id); err != nil {
-			return false, &permanentError{fmt.Errorf("save enrolled identity: %w", err)}
-		}
-	}
-	log.Printf("connected as %s (%s)", c.Name, id.ID)
+	log.Printf("connected as node %s", welcome.ID)
 	pong := make(chan struct{}, 1)
 	reportInterval := welcome.ReportInterval
 	if reportInterval < 5 || reportInterval > 3600 {
@@ -322,8 +212,13 @@ func connect(parent context.Context, c Config, id identity, dial nativeDial) (bo
 			case interval := <-intervals:
 				ticker.Reset(time.Duration(interval) * time.Second)
 			case <-ticker.C:
-				info := Collect(ctx)
-				if err := s.send(protocol.Message{Type: "info", Info: &info}); err != nil {
+				metrics := collectMetrics(ctx)
+				report := protocol.Message{Type: "metrics", Metrics: &metrics}
+				if !welcome.MetricsOnly {
+					info := hostInfo.WithMetrics(metrics)
+					report = protocol.Message{Type: "info", Info: &info}
+				}
+				if err := s.send(report); err != nil {
 					stop()
 					return
 				}
@@ -336,7 +231,7 @@ func connect(parent context.Context, c Config, id identity, dial nativeDial) (bo
 			return true, err
 		}
 		if m.Type == "revoked" {
-			return true, &permanentError{fmt.Errorf("node deleted or access revoked; use --rejoin or a new join key to request admission again")}
+			return true, &permanentError{fmt.Errorf("node deleted or access revoked; configure a new token or clear token to request admission again")}
 		}
 		if m.Type == "pong" {
 			select {
@@ -361,11 +256,11 @@ func connect(parent context.Context, c Config, id identity, dial nativeDial) (bo
 		}
 		if m.Type == "stream_close" {
 			s.mu.Lock()
-			cancel := s.streams[m.ID]
-			s.mu.Unlock()
-			if cancel != nil {
+			if cancel := s.streams[m.ID]; cancel != nil {
 				cancel()
+				s.streams[m.ID] = nil
 			}
+			s.mu.Unlock()
 			continue
 		}
 		if m.Type == "term_resize" || m.Type == "term_close" {
@@ -379,6 +274,19 @@ func connect(parent context.Context, c Config, id identity, dial nativeDial) (bo
 		}
 		if m.ID == "" || m.Command == "" || len(m.Command) > 16<<10 || m.TimeoutSeconds < 1 || m.TimeoutSeconds > protocol.MaxCommandTimeout {
 			return true, &permanentError{fmt.Errorf("invalid command")}
+		}
+		s.mu.Lock()
+		updating := s.updating
+		s.mu.Unlock()
+		if updating || !s.capabilities.Allows("exec") {
+			message := "command disabled by Agent configuration"
+			if updating {
+				message = "agent is updating"
+			}
+			if err := s.send(protocol.Message{Type: "result", ID: m.ID, Error: message}); err != nil {
+				return true, err
+			}
+			continue
 		}
 		select {
 		case s.commandBusy <- struct{}{}:

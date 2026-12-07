@@ -4,7 +4,7 @@
   import NodeMenu from '@/features/nodes/NodeMenu.svelte';
   import FileBrowser from '@/features/files/FileBrowser.svelte';
   import Forwards from '@/features/forwards/Forwards.svelte';
-  import type { Node } from '@/features/nodes/types';
+  import { allows, type Node } from '@/features/nodes/types';
   import type { FileEntry } from '@/features/files/api';
   import type { Transfers } from '@/features/transfers/store.svelte';
   import type { Confirmation } from '@/shared/components/ConfirmDialog.svelte';
@@ -45,6 +45,19 @@
     { id: 'forwards', label: 'portForwards' },
   ] as const;
   let tabs = $state([...initialTabs]);
+  const filesEnabled = $derived(allows(node, 'file_manager'));
+  const forwardsEnabled = $derived(allows(node, 'forward'));
+  const visibleTabs = $derived(
+    tabs.filter(
+      ({ id }) =>
+        id === 'info' || (id === 'files' ? filesEnabled : forwardsEnabled),
+    ),
+  );
+  $effect(() => {
+    if (!filesEnabled) filesMounted = false;
+    if (!forwardsEnabled) forwardsMounted = false;
+    if (!visibleTabs.some(({ id }) => id === tab)) tab = 'info';
+  });
   function select(value: string) {
     tab = value;
     if (value === 'files') filesMounted = true;
@@ -60,7 +73,7 @@
       role="tablist"
       aria-label={t('nodePanel')}
     >
-      {#each tabs as item, index (item.id)}<button
+      {#each visibleTabs as item, index (item.id)}<button
           class="workspace-tab"
           data-tab-id={item.id}
           role="tab"
@@ -72,7 +85,11 @@
           onkeydown={(e) => {
             if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
               e.preventDefault();
-              const next = tabs[(index + (e.key === 'ArrowRight' ? 1 : 2)) % 3];
+              const step = e.key === 'ArrowRight' ? 1 : -1;
+              const next =
+                visibleTabs[
+                  (index + step + visibleTabs.length) % visibleTabs.length
+                ];
               select(next.id);
               document
                 .getElementById(`node-${node.id}-${next.id}-tab`)
@@ -103,34 +120,36 @@
       {/snippet}
     </NodeInfo>
   </div>
-  <div
-    class="node-panel-tab"
-    role="tabpanel"
-    id={`node-${node.id}-files`}
-    aria-labelledby={`node-${node.id}-files-tab`}
-    hidden={tab !== 'files'}
-  >
-    {#if filesMounted}<FileBrowser
-        {node}
-        active={active && tab === 'files'}
-        {manager}
-        {onerror}
-        {onrequestconfirm}
-        {onrefreshnode}
-        {onopen}
-      />{/if}
-  </div>
-  <div
-    class="node-panel-tab"
-    role="tabpanel"
-    id={`node-${node.id}-forwards`}
-    aria-labelledby={`node-${node.id}-forwards-tab`}
-    hidden={tab !== 'forwards'}
-  >
-    {#if forwardsMounted}<Forwards
-        {node}
-        active={active && tab === 'forwards'}
-        {onrequestconfirm}
-      />{/if}
-  </div>
+  {#if filesEnabled}
+    <div
+      class="node-panel-tab"
+      role="tabpanel"
+      id={`node-${node.id}-files`}
+      aria-labelledby={`node-${node.id}-files-tab`}
+      hidden={tab !== 'files'}
+    >
+      {#if filesMounted}<FileBrowser
+          {node}
+          active={active && tab === 'files'}
+          {manager}
+          {onerror}
+          {onrequestconfirm}
+          {onrefreshnode}
+          {onopen}
+        />{/if}
+    </div>{/if}
+  {#if forwardsEnabled}
+    <div
+      class="node-panel-tab"
+      role="tabpanel"
+      id={`node-${node.id}-forwards`}
+      aria-labelledby={`node-${node.id}-forwards-tab`}
+      hidden={tab !== 'forwards'}
+    >
+      {#if forwardsMounted}<Forwards
+          {node}
+          active={active && tab === 'forwards'}
+          {onrequestconfirm}
+        />{/if}
+    </div>{/if}
 </aside>

@@ -189,6 +189,7 @@ export function fixtures() {
   const nodes: Node[] = specs.map(([name, profile, state], i) => {
     const info = {
       ...profiles[profile],
+      agent_version: '0.3.0',
       collected_at: ago(i % 25),
       hostname: name,
       cpu_percent: 8.2 + i * 2.7,
@@ -197,6 +198,15 @@ export function fixtures() {
       bytes_sent: (i + 1) * 830 * MiB,
       bytes_recv: (i + 1) * 3.6 * GiB,
     };
+    if (name === 'padavan-edge' || name === 'storage-nas-01') {
+      const storage = name === 'storage-nas-01';
+      info.capabilities = {
+        terminal: storage,
+        command: !storage,
+        file_manager: storage,
+        forward: storage,
+      };
+    }
     if (i === 1 || i === 18)
       Object.assign(info, {
         cpu_percent: 97.4,

@@ -4,6 +4,7 @@
     Braces,
     FolderClosed,
     Keyboard,
+    PanelTop,
     Radio,
     Server,
     Shield,
@@ -58,6 +59,7 @@
   let error = $state('');
   let scroll: HTMLDivElement;
   const sections = [
+    'page',
     'editor',
     'terminal',
     'files',
@@ -68,7 +70,7 @@
     'security',
   ] as const;
   type Section = (typeof sections)[number];
-  let active = $state<Section>('editor');
+  let active = $state<Section>('page');
   let anchorScroll = -1;
   const editor = $derived(draft.browser.editor);
   const term = $derived(draft.browser.terminal);
@@ -278,8 +280,8 @@
   </div>
   {@render number(
     'settingsFontSize',
-    config.fontSize,
-    (value) => (config.fontSize = value),
+    config.font_size,
+    (value) => (config.font_size = value),
     8,
     32,
     1,
@@ -288,8 +290,8 @@
   )}
   {@render number(
     'settingsLineHeight',
-    config.lineHeight,
-    (value) => (config.lineHeight = value),
+    config.line_height,
+    (value) => (config.line_height = value),
     1,
     2,
     0.1,
@@ -356,14 +358,8 @@
       >
         <div class="settings-body" inert={saving || loading}>
           <nav class="settings-nav" aria-label={t('settings')}>
-            <button
-              type="button"
-              class:current={active === 'editor'}
-              aria-current={active === 'editor' ? 'location' : undefined}
-              onclick={() => select('editor')}
-            >
-              <Braces size={16} aria-hidden="true" />{t('settingsEditor')}
-            </button>
+            {@render nav('page', 'settingsPage', PanelTop)}
+            {@render nav('editor', 'settingsEditor', Braces)}
             {@render nav('terminal', 'terminalConnection', SquareTerminal)}
             <button
               type="button"
@@ -393,13 +389,25 @@
             bind:this={scroll}
             onscroll={trackSection}
           >
+            <section id="settings-page" aria-labelledby="page-heading">
+              <h2 id="page-heading">{t('settingsPage')}</h2>
+              <div class="setting-row">
+                <label for={id + '-page-title'}>{t('settingsPageTitle')}</label>
+                <input
+                  id={id + '-page-title'}
+                  type="text"
+                  placeholder={globalDefaults.browser.title}
+                  bind:value={draft.browser.title}
+                />
+              </div>
+            </section>
             <section id="settings-editor" aria-labelledby="editor-heading">
               <h2 id="editor-heading">{t('settingsEditor')}</h2>
               <pre
                 class="editor-preview"
                 style:font-family={editor.font}
-                style:font-size={editor.fontSize + 'px'}
-                style:line-height={editor.lineHeight}
+                style:font-size={editor.font_size + 'px'}
+                style:line-height={editor.line_height}
                 style:color={editorPreview.foreground}
                 aria-hidden="true"><span
                   style:color={editorPreview.comment.color}
@@ -422,18 +430,18 @@
               {@render appearance(editor, 'editor')}
               {@render toggle(
                 'showLineNumbers',
-                editor.lineNumbers,
-                (value) => (editor.lineNumbers = value),
+                editor.line_numbers,
+                (value) => (editor.line_numbers = value),
               )}
               {@render toggle(
                 'wordWrap',
-                editor.wordWrap,
-                (value) => (editor.wordWrap = value),
+                editor.word_wrap,
+                (value) => (editor.word_wrap = value),
               )}
               {@render number(
                 'settingsTabWidth',
-                editor.tabWidth,
-                (value) => (editor.tabWidth = value),
+                editor.tab_width,
+                (value) => (editor.tab_width = value),
                 1,
                 8,
               )}
@@ -454,8 +462,8 @@
               </div>
               {@render number(
                 'settingsPreviewLines',
-                editor.previewLines,
-                (value) => (editor.previewLines = value),
+                editor.preview_lines,
+                (value) => (editor.preview_lines = value),
                 1,
                 10000,
                 1,
@@ -463,8 +471,8 @@
               )}
               {@render toggle(
                 'settingsAutoSave',
-                editor.autoSave,
-                (value) => (editor.autoSave = value),
+                editor.auto_save,
+                (value) => (editor.auto_save = value),
                 'settingsAutoSaveHint',
               )}
             </section>
@@ -473,8 +481,8 @@
               <pre
                 class="terminal-preview"
                 style:font-family={term.font}
-                style:font-size={term.fontSize + 'px'}
-                style:line-height={term.lineHeight}
+                style:font-size={term.font_size + 'px'}
+                style:line-height={term.line_height}
                 style:color={terminalPreview.foreground}
                 aria-hidden="true"><span style:color={terminalPreview.green}
                   >probex@node</span
@@ -493,21 +501,21 @@
                     ['underline', 'settingsCursorUnderline'],
                   ])}
                   bind:value={
-                    () => term.cursorStyle,
+                    () => term.cursor_style,
                     (value) =>
-                      (term.cursorStyle = value as typeof term.cursorStyle)
+                      (term.cursor_style = value as typeof term.cursor_style)
                   }
                 />
               </div>
               {@render toggle(
                 'settingsCursorBlink',
-                term.cursorBlink,
-                (value) => (term.cursorBlink = value),
+                term.cursor_blink,
+                (value) => (term.cursor_blink = value),
               )}
               {@render toggle(
                 'settingsConfirmPaste',
-                term.confirmPaste,
-                (value) => (term.confirmPaste = value),
+                term.confirm_paste,
+                (value) => (term.confirm_paste = value),
               )}
             </section>
             <section id="settings-files" aria-labelledby="files-heading">
@@ -519,8 +527,8 @@
               )}
               {@render toggle(
                 'settingsDirectoriesFirst',
-                files.directoriesFirst,
-                (value) => (files.directoriesFirst = value),
+                files.directories_first,
+                (value) => (files.directories_first = value),
               )}
               <div class="setting-row">
                 <span>{t('settingsFileColumns')}</span>
@@ -554,8 +562,8 @@
               </div>
               {@render number(
                 'settingsRowHeight',
-                files.rowHeight,
-                (value) => (files.rowHeight = value),
+                files.row_height,
+                (value) => (files.row_height = value),
                 24,
                 44,
               )}
@@ -595,8 +603,8 @@
               <p class="settings-note">{t('settingsAllNodes')}</p>
               {@render number(
                 'settingsReportInterval',
-                draft.agent.reportInterval,
-                (value) => (draft.agent.reportInterval = value),
+                draft.agent.report_interval,
+                (value) => (draft.agent.report_interval = value),
                 5,
                 3600,
                 1,
@@ -608,15 +616,15 @@
               <p class="settings-note">{t('settingsMockPolicy')}</p>
               {@render number(
                 'settingsCommandTimeout',
-                draft.server.commandTimeout,
-                (value) => (draft.server.commandTimeout = value),
+                draft.server.command_timeout,
+                (value) => (draft.server.command_timeout = value),
                 1,
                 86400,
               )}
               {@render number(
                 'settingsHistoryDays',
-                draft.server.historyDays,
-                (value) => (draft.server.historyDays = value),
+                draft.server.command_history_days,
+                (value) => (draft.server.command_history_days = value),
                 0,
                 3650,
                 1,
@@ -624,8 +632,8 @@
               )}
               {@render number(
                 'settingsSessionHours',
-                draft.server.sessionHours,
-                (value) => (draft.server.sessionHours = value),
+                draft.server.session_hours,
+                (value) => (draft.server.session_hours = value),
                 1,
                 480,
               )}

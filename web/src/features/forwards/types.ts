@@ -9,7 +9,12 @@ export type Forward = {
   target_host: string;
   target_port: number;
   status:
-    'ready' | 'stopped' | 'target_error' | 'node_offline' | 'listen_error';
+    | 'ready'
+    | 'stopped'
+    | 'disabled'
+    | 'target_error'
+    | 'node_offline'
+    | 'listen_error';
   error: string;
 };
 export function targetAddress(

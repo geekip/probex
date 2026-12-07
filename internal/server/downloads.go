@@ -28,6 +28,7 @@ type download struct {
 type downloadTask struct {
 	data     download
 	owner    *fileOwner
+	peer     *peer
 	ctx      context.Context
 	cancel   context.CancelFunc
 	stopPeer func() bool
@@ -58,13 +59,12 @@ func (s *Server) failDownload(task *downloadTask, err error) {
 	s.downloadEvent(task)
 }
 func (s *Server) grantDownload(ctx context.Context, owner *fileOwner, nodeID, path string) (download, error) {
-	s.mu.Lock()
-	p := s.peers[nodeID]
-	s.mu.Unlock()
-	if p == nil {
-		return download{}, operationError(409, "node_offline", "node offline")
+	p, finish, err := s.beginFileTask(nodeID, nil)
+	if err != nil {
+		return download{}, err
 	}
-	meta, body, err := s.callFile(ctx, nodeID, files.Request{Op: "read.info", Path: path, Owner: owner.id}, nil)
+	defer finish()
+	meta, body, err := s.callFile(ctx, nodeID, p, files.Request{Op: "read.info", Path: path, Owner: owner.id}, nil)
 	if err != nil {
 		return download{}, operationError(502, "node_unavailable", err.Error())
 	}
@@ -78,7 +78,7 @@ func (s *Server) grantDownload(ctx context.Context, owner *fileOwner, nodeID, pa
 	}
 	taskCtx, taskCancel := context.WithCancel(owner.ctx)
 	snapshot := download{ID: protocol.RandomID(), NodeID: nodeID, Path: path, Size: meta.Size, State: "queued", Transport: mode}
-	task := &downloadTask{data: snapshot, owner: owner, ctx: taskCtx, cancel: taskCancel}
+	task := &downloadTask{data: snapshot, owner: owner, peer: p, ctx: taskCtx, cancel: taskCancel}
 	s.filesMu.Lock()
 	if owner.ctx.Err() != nil {
 		s.filesMu.Unlock()
@@ -175,7 +175,7 @@ func (s *Server) openBlobDownload(ctx context.Context, owner *fileOwner, node, i
 	if snap.State == "failed" {
 		return files.Reply{}, nil, operationError(409, "node_offline", "node disconnected")
 	}
-	reply, body, err := s.callFile(ctx, node, files.Request{Op: "read", Path: snap.Path, Owner: owner.id}, nil)
+	reply, body, err := s.callFile(ctx, node, task.peer, files.Request{Op: "read", Path: snap.Path, Owner: owner.id}, nil)
 	if err != nil {
 		return files.Reply{}, nil, operationError(502, "node_unavailable", err.Error())
 	}
@@ -229,8 +229,14 @@ func (s *Server) downloadAPI(w http.ResponseWriter, r *http.Request, path string
 	s.serveDownload(w, r, task)
 }
 func (s *Server) serveDownloadRange(ctx context.Context, w http.ResponseWriter, r *http.Request, task *downloadTask, snap download) {
+	p, finish, err := s.beginFileTask(snap.NodeID, task.peer)
+	if err != nil {
+		fileProblem(w, r, 502, "node_unavailable", err.Error())
+		return
+	}
+	defer finish()
 	req := files.Request{Op: "read.info", Path: snap.Path, Owner: task.owner.id}
-	reply, body, err := s.callFile(ctx, snap.NodeID, req, nil)
+	reply, body, err := s.callFile(ctx, snap.NodeID, p, req, nil)
 	if err != nil {
 		fileProblem(w, r, 502, "node_unavailable", err.Error())
 		return
@@ -245,7 +251,7 @@ func (s *Server) serveDownloadRange(ctx context.Context, w http.ResponseWriter, 
 		return
 	}
 	fileAttachment(w, snap.Path)
-	f := &remoteFile{ctx: ctx, server: s, node: snap.NodeID, request: req, size: snap.Size}
+	f := &remoteFile{ctx: ctx, server: s, peer: p, node: snap.NodeID, request: req, size: snap.Size}
 	defer f.close()
 	http.ServeContent(w, r, snap.Path, *reply.Modified, f)
 }
@@ -283,7 +289,14 @@ func (s *Server) serveDownload(w http.ResponseWriter, r *http.Request, task *dow
 	s.filesMu.Lock()
 	snapshot := task.data
 	s.filesMu.Unlock()
-	reply, body, err := s.callFile(ctx, snapshot.NodeID, files.Request{Op: "read", Path: snapshot.Path, Owner: task.owner.id}, nil)
+	p, finish, err := s.beginFileTask(snapshot.NodeID, task.peer)
+	if err != nil {
+		s.failDownload(task, err)
+		fileProblem(w, r, 502, "node_unavailable", err.Error())
+		return
+	}
+	defer finish()
+	reply, body, err := s.callFile(ctx, snapshot.NodeID, p, files.Request{Op: "read", Path: snapshot.Path, Owner: task.owner.id}, nil)
 	if err != nil {
 		s.failDownload(task, err)
 		fileProblem(w, r, 502, "node_unavailable", err.Error())

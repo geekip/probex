@@ -154,6 +154,13 @@ func TestDialNativeRequiresALPN(t *testing.T) {
 	if _, err := DialNative(t.Context(), "tls://"+s.Listener.Addr().String(), ca, NativeHello{Purpose: "admin"}); err == nil {
 		t.Fatal("connected to HTTP-only server")
 	}
+	dial, err := NewAgentDialer("tls://"+s.Listener.Addr().String(), nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dial(t.Context(), NativeHello{Purpose: "agent"}); err == nil {
+		t.Fatal("verification disabled also bypassed native Agent ALPN")
+	}
 }
 
 func TestDialNativeCancelTLSHandshake(t *testing.T) {

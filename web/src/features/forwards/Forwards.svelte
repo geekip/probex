@@ -43,6 +43,7 @@
     stopped: 'forwardStopped',
     target_error: 'forwardTargetError',
     node_offline: 'forwardNodeOffline',
+    disabled: 'forwardDisabled',
     listen_error: 'forwardPortUnavailable',
   } as const;
   function mergeMapping(mapping: Forward) {

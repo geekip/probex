@@ -95,7 +95,7 @@
       !pinned &&
       !content.contains(target) &&
       !target.closest(
-        '#transfer-window-trigger,.transfer-toolbar-menu,[role="alertdialog"],.confirmation-overlay,[data-placement="toast"]',
+        '#transfer-window-trigger,.transfer-toolbar-menu,.transfer-tooltip,[role="alertdialog"],.confirmation-overlay,[data-placement="toast"]',
       )
     )
       manager.visible = false;

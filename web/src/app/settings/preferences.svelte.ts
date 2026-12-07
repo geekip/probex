@@ -7,7 +7,10 @@ import {
 } from './model';
 import { editorThemes, terminalThemes } from './palettes';
 
-export const browserSettings = $state<BrowserSettings>(browserDefaults());
+export const browserSettings = $state<BrowserSettings>({
+  ...browserDefaults(),
+  title: document.title,
+});
 
 function apply(settings: GlobalSettings) {
   const { editor, terminal } = settings.browser;
@@ -16,6 +19,7 @@ function apply(settings: GlobalSettings) {
   if (!Object.hasOwn(terminalThemes, terminal.palette))
     terminal.palette = 'default';
   const incoming = settings.browser;
+  browserSettings.title = incoming.title;
   for (const key of ['editor', 'terminal', 'files', 'transfers'] as const) {
     for (const [field, value] of Object.entries(incoming[key])) {
       const group = browserSettings[key] as Record<string, unknown>;

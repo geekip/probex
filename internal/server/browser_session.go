@@ -18,7 +18,7 @@ type loginFailures struct {
 }
 
 func (s *Server) sessionID(r *http.Request) string {
-	c, err := r.Cookie(sessionCookieName(r))
+	c, err := r.Cookie(s.sessionCookieName(r))
 	if err != nil {
 		return ""
 	}
@@ -46,7 +46,7 @@ func (s *Server) newBrowserSession(r *http.Request, now time.Time) *http.Cookie 
 	}
 	s.sessions[id] = now.Add(duration)
 	s.mu.Unlock()
-	return &http.Cookie{Name: sessionCookieName(r), Value: id, Path: "/", HttpOnly: true, Secure: secureRequest(r), SameSite: http.SameSiteStrictMode, MaxAge: int(duration.Seconds())}
+	return &http.Cookie{Name: s.sessionCookieName(r), Value: id, Path: "/", HttpOnly: true, Secure: s.secureRequest(r), SameSite: http.SameSiteStrictMode, MaxAge: int(duration.Seconds())}
 }
 
 func (s *Server) revokeOtherBrowserSessions(keep string) {
@@ -86,7 +86,7 @@ func (s *Server) revokeSession(id string) {
 func (s *Server) browserOnly(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		socket := r.Header.Get("Upgrade") != ""
-		if (socket || r.Header.Get("Origin") != "" || r.Method != "GET" && r.Method != "HEAD") && !sameOrigin(r) {
+		if (socket || r.Header.Get("Origin") != "" || r.Method != "GET" && r.Method != "HEAD") && !s.sameOrigin(r) {
 			problem(w, r, 403, "origin rejected")
 			return
 		}
@@ -115,7 +115,7 @@ func (s *Server) browserOnly(next http.HandlerFunc) http.HandlerFunc {
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	id, _ := r.Context().Value(sessionKey{}).(string)
 	s.revokeSession(id)
-	http.SetCookie(w, &http.Cookie{Name: sessionCookieName(r), Value: "", Path: "/", HttpOnly: true, Secure: secureRequest(r), SameSite: http.SameSiteStrictMode, MaxAge: -1})
+	http.SetCookie(w, &http.Cookie{Name: s.sessionCookieName(r), Value: "", Path: "/", HttpOnly: true, Secure: s.secureRequest(r), SameSite: http.SameSiteStrictMode, MaxAge: -1})
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 

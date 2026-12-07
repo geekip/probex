@@ -11,6 +11,8 @@ import (
 	"time"
 )
 
+var errFilesDisabled = errors.New("file management is disabled on this agent")
+
 type streamResult struct {
 	stream *tunnel.Stream
 	err    error
@@ -23,6 +25,11 @@ type dataStream struct {
 }
 
 func (s *Server) openStream(ctx context.Context, nodeID string, m protocol.Message) (*tunnel.Stream, error) {
+	return s.openPeerStream(ctx, nodeID, m, nil)
+}
+
+// Multi-step file operations and releases belong to one authenticated session.
+func (s *Server) openPeerStream(ctx context.Context, nodeID string, m protocol.Message, expected *peer) (*tunnel.Stream, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	d := &dataStream{purpose: m.Purpose, ticket: protocol.RandomID(), expires: time.Now().Add(10 * time.Second), ctx: ctx, result: make(chan streamResult, 1)}
 	id := protocol.RandomID()
@@ -36,6 +43,19 @@ func (s *Server) openStream(ctx context.Context, nodeID string, m protocol.Messa
 		cancel()
 		return nil, errors.New("node offline")
 	}
+	if !p.capabilities.Allows(m.Purpose) {
+		s.mu.Unlock()
+		cancel()
+		if m.Purpose == "file" {
+			return nil, errFilesDisabled
+		}
+		return nil, fmt.Errorf("%s is disabled on this agent", m.Purpose)
+	}
+	if s.restarting || (expected != nil && p != expected) || (m.Purpose != "release" && p.updating) {
+		s.mu.Unlock()
+		cancel()
+		return nil, errors.New("node or server updating, or session changed")
+	}
 	if err := ctx.Err(); err != nil {
 		s.mu.Unlock()
 		cancel()
@@ -47,14 +67,15 @@ func (s *Server) openStream(ctx context.Context, nodeID string, m protocol.Messa
 	cleanup := func() {
 		cancel()
 		stopPeer()
-		s.mu.Lock()
-		delete(p.streams, id)
-		s.mu.Unlock()
 		if p.ctx.Err() == nil {
 			if err := p.send(p.ctx, protocol.Message{Type: "stream_close", ID: id}); err != nil {
 				p.conn.Close()
 			}
 		}
+		s.mu.Lock()
+		delete(p.streams, id)
+		s.deliverAgentRelease(nodeID, p)
+		s.mu.Unlock()
 	}
 	m.Type, m.ID, m.Ticket = "stream_open", id, ticket
 	if err := p.send(p.ctx, m); err != nil {
@@ -96,19 +117,23 @@ func (s *Server) streamError(p *peer, m protocol.Message) error {
 	return nil
 }
 
-func (s *Server) serveNativeData(ctx context.Context, conn net.Conn, h protocol.NativeHello, local bool) {
-	if local {
+func (s *Server) serveNativeData(ctx context.Context, conn net.Conn, h protocol.NativeHello, source connectionSource) {
+	if source == localPipe {
 		if h.NodeID != protocol.LocalNodeID {
 			nativeProblem(conn, "denied", errors.New("invalid built-in identity"))
 			return
 		}
 	} else {
-		if !protocol.ValidNodeID(h.NodeID) || !validKey(h.Key) {
+		token := h.Token
+		if token == "" {
+			token = h.Key
+		}
+		if !protocol.ValidNodeID(h.NodeID) || !validKey(token) {
 			nativeProblem(conn, "denied", errors.New("invalid node credentials"))
 			return
 		}
 		node, err := s.store.node(h.NodeID)
-		if errors.Is(err, sql.ErrNoRows) || (err == nil && (node.Admission != "approved" || !equal(node.KeyHash, hash(h.Key)))) {
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && (node.Admission != "approved" || !equal(node.KeyHash, hash(token)))) {
 			nativeProblem(conn, "denied", errors.New("invalid node credentials"))
 			return
 		}
@@ -138,11 +163,28 @@ func (s *Server) serveNativeData(ctx context.Context, conn net.Conn, h protocol.
 		return
 	}
 	stream := tunnel.New(d.ctx, conn)
+	defer stream.Close()
 	d.result <- streamResult{stream: stream}
-	select {
-	case <-ctx.Done():
-	case <-d.ctx.Done():
-	case <-stream.Done():
+	var keepalive <-chan time.Time
+	if source == agentWebSocket && d.purpose == "terminal" {
+		ticker := time.NewTicker(20 * time.Second)
+		defer ticker.Stop()
+		keepalive = ticker.C
 	}
-	stream.Close()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-d.ctx.Done():
+			return
+		case <-stream.Done():
+			return
+		case <-keepalive:
+			// NetConn sends an empty WebSocket message. Proxies see traffic,
+			// while the Agent's NetConn reader delivers no bytes to the PTY.
+			if _, err := conn.Write(nil); err != nil {
+				return
+			}
+		}
+	}
 }

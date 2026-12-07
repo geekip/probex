@@ -42,7 +42,7 @@ type fileEvent struct {
 }
 
 func (s *Server) fileSession(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("Origin") != "" && !sameOrigin(r) {
+	if r.Header.Get("Origin") != "" && !s.sameOrigin(r) {
 		fileProblem(w, r, 403, "unauthorized", "origin rejected")
 		return
 	}
@@ -67,7 +67,7 @@ func (s *Server) fileSession(w http.ResponseWriter, r *http.Request) {
 	defer conn.CloseNow()
 	conn.SetReadLimit(protocol.MaxMessage)
 	writer := &browserWriter{ctx: ctx, conn: conn, control: make(chan browserWrite, 64), bulk: make(chan browserWrite, webStreamLimit)}
-	owner := &fileOwner{id: protocol.RandomID(), session: sessionID, remote: r.RemoteAddr, host: r.Host, protected: protectedAuthRequest(r), conn: conn, ctx: ctx, cancel: cancel, nodes: map[string]bool{}, notices: make(chan fileEvent, 64), writes: make(map[uploadKey]context.CancelFunc)}
+	owner := &fileOwner{id: protocol.RandomID(), session: sessionID, remote: r.RemoteAddr, host: r.Host, protected: s.protectedAuthRequest(r), conn: conn, ctx: ctx, cancel: cancel, nodes: map[string]bool{}, notices: make(chan fileEvent, 64), writes: make(map[uploadKey]context.CancelFunc)}
 	owner.writer = writer
 	s.mu.Lock()
 	if s.closed || ctx.Err() != nil || !s.sessions[sessionID].After(time.Now()) {
@@ -220,7 +220,7 @@ func (s *Server) endFileOwner(owner *fileOwner) {
 	s.filesMu.Unlock()
 	for _, node := range nodes {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		reply, body, err := s.callFile(ctx, node, files.Request{Op: "owner.cancel", Owner: owner.id}, nil)
+		reply, body, err := s.callFile(ctx, node, nil, files.Request{Op: "owner.cancel", Owner: owner.id}, nil)
 		if err != nil {
 			s.mu.Lock()
 			online := s.peers[node] != nil
@@ -236,6 +236,16 @@ func (s *Server) endFileOwner(owner *fileOwner) {
 			body.Close()
 		}
 		cancel()
+		s.mu.Lock()
+		if p := s.peers[node]; p != nil {
+			for id, uploadOwner := range p.uploadOwners {
+				if uploadOwner == owner.id {
+					delete(p.uploadOwners, id)
+				}
+			}
+			s.deliverAgentRelease(node, p)
+		}
+		s.mu.Unlock()
 	}
 }
 func (s *Server) stopFileSessions(session string) {

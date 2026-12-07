@@ -132,6 +132,7 @@ func TestForwardNamedDualProtocolEdit(t *testing.T) {
 	}
 	probeUDP.Close()
 	f.stopAgent()
+	serverAddress := f.http.Listener.Addr().String()
 	f.app.Close()
 	f.http.Close()
 	if err := f.store.Close(); err != nil {
@@ -145,7 +146,7 @@ func TestForwardNamedDualProtocolEdit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.http = startEndpoint(t, f.app, "127.0.0.1:0", nil)
+	f.http = startEndpoint(t, f.app, serverAddress, nil)
 	f.startAgent()
 	f.node()
 	var restored []server.Forward

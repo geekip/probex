@@ -2,12 +2,40 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"path/filepath"
 	"testing"
 )
+
+func TestLoopbackProxyMatchesExactInterfaceIP(t *testing.T) {
+	var app Server
+	local := map[netip.Addr]struct{}{netip.MustParseAddr("192.0.2.42"): {}}
+	ctx := context.WithValue(t.Context(), localProxyAddressesKey{}, local)
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://probex.test/api/session", nil)
+	req.Header.Set("X-Forwarded-Proto", "https")
+	for peer, want := range map[string]bool{"192.0.2.42:1234": true, "[::ffff:192.0.2.42]:1234": true, "192.0.2.43:1234": false} {
+		req.RemoteAddr = peer
+		if got := app.secureRequest(req); got != want {
+			t.Errorf("HTTPS from %s = %t, want %t", peer, got, want)
+		}
+	}
+}
+
+func TestAmbiguousForwardedProto(t *testing.T) {
+	var app Server
+	req := httptest.NewRequest(http.MethodGet, "http://probex.test/api/session", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
+	for _, values := range [][]string{{"https", "http"}, {"https, http"}} {
+		req.Header["X-Forwarded-Proto"] = values
+		if app.secureRequest(req) {
+			t.Errorf("conflicting protocol headers recognized as HTTPS: %v", values)
+		}
+	}
+}
 
 func TestSessionCookieTransportAndLogout(t *testing.T) {
 	store, err := OpenStore(filepath.Join(t.TempDir(), "session.db"))
@@ -15,7 +43,10 @@ func TestSessionCookieTransportAndLogout(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	app, err := New(store, Config{Password: "test-admin"})
+	app, err := New(store, Config{
+		Password:       "test-admin",
+		TrustedProxies: []netip.Prefix{netip.MustParsePrefix("192.0.2.16/28"), netip.MustParsePrefix("2001:db8::1/128")},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -27,6 +58,10 @@ func TestSessionCookieTransportAndLogout(t *testing.T) {
 		{"direct HTTP", "192.0.2.1:1234", "", false, false},
 		{"direct HTTPS", "192.0.2.1:1234", "", true, true},
 		{"local HTTPS proxy", "127.0.0.1:1234", "https", false, true},
+		{"configured proxy CIDR", "192.0.2.17:1234", "https", false, true},
+		{"configured IPv4-mapped peer", "[::ffff:192.0.2.17]:1234", "https", false, true},
+		{"configured IPv6 proxy", "[2001:db8::1]:1234", "https", false, true},
+		{"configured proxy using HTTP", "192.0.2.17:1234", "http", false, false},
 		{"untrusted forwarded header", "192.0.2.1:1234", "https", false, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {

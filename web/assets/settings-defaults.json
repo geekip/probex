@@ -1,37 +1,42 @@
 {
   "browser": {
+    "title": "Probex",
     "editor": {
       "palette": "default",
       "font": "Consolas, Menlo, Monaco, \"PingFang SC\", \"Microsoft YaHei\", monospace",
-      "fontSize": 12,
-      "lineHeight": 1.4,
-      "lineNumbers": true,
-      "wordWrap": true,
-      "tabWidth": 2,
+      "font_size": 12,
+      "line_height": 1.4,
+      "line_numbers": true,
+      "word_wrap": true,
+      "tab_width": 2,
       "indentation": "spaces",
-      "autoSave": false,
-      "previewLines": 500
+      "auto_save": false,
+      "preview_lines": 500
     },
     "terminal": {
       "palette": "default",
       "font": "Consolas, Menlo, Monaco, \"PingFang SC\", \"Microsoft YaHei\", monospace",
-      "fontSize": 12,
-      "lineHeight": 1,
-      "cursorStyle": "block",
-      "cursorBlink": true,
-      "confirmPaste": false
+      "font_size": 12,
+      "line_height": 1,
+      "cursor_style": "block",
+      "cursor_blink": true,
+      "confirm_paste": false
     },
     "files": {
       "hidden": true,
       "columns": ["mtime", "type", "size", "mode", "owner"],
       "sort": "name",
       "order": "asc",
-      "directoriesFirst": true,
-      "rowHeight": 28
+      "directories_first": true,
+      "row_height": 28
     },
     "transfers": { "conflict": "ask" },
     "shortcuts": {}
   },
-  "agent": { "reportInterval": 30 },
-  "server": { "commandTimeout": 60, "historyDays": 0, "sessionHours": 12 }
+  "agent": { "report_interval": 30 },
+  "server": {
+    "command_timeout": 60,
+    "command_history_days": 0,
+    "session_hours": 12
+  }
 }

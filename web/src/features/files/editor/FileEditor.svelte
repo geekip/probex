@@ -23,6 +23,7 @@
   import { coalesce } from '@/shared/coalesce';
   import { useWorkspace } from '@/shared/workspace.svelte';
   import type { TextMeta } from './types';
+  import { allows } from '@/features/nodes/types';
   import type { OpenedFile } from '@/features/files/editor/FileWindow.svelte';
   import type { Confirmation } from '@/shared/components/ConfirmDialog.svelte';
   import {
@@ -79,7 +80,16 @@
     indentation = new Compartment(),
     phrases = new Compartment(),
     wrapping = new Compartment();
-  const readonly = $derived(document?.readonly ?? true);
+  const filesEnabled = $derived(allows(file.node, 'file_manager'));
+  const readonly = $derived(!filesEnabled || (document?.readonly ?? true));
+  $effect(() => {
+    if (!filesEnabled) {
+      clearTimeout(autoSaveTimer);
+      saves.cancel();
+      controller?.abort();
+    }
+    view?.dispatch({ effects: input.reconfigure(inputMode(readonly)) });
+  });
   const unavailable = $derived(!!blocked || !!loadError);
   const saves = coalesce(200, saveDocument);
   export function status() {
@@ -98,7 +108,8 @@
         editable && file.node.online && !file.nodeMissing && !file.saving,
       canSave:
         editable && file.node.online && !file.missing && !file.nodeMissing,
-      canReload: !file.loading && !file.saving && file.node.online,
+      canReload:
+        filesEnabled && !file.loading && !file.saving && file.node.online,
     };
   }
   export function search() {
@@ -150,7 +161,7 @@
           overflow: 'auto',
         },
         '.cm-content, .cm-gutters': {
-          lineHeight: String(browserSettings.editor.lineHeight),
+          lineHeight: String(browserSettings.editor.line_height),
         },
         '.cm-lineNumbers': {
           display: showLineNumbers ? 'flex !important' : 'none !important',
@@ -179,7 +190,7 @@
     );
   }
   function indentationSettings() {
-    const { tabWidth, indentation } = browserSettings.editor;
+    const { tab_width: tabWidth, indentation } = browserSettings.editor;
     return [
       EditorState.tabSize.of(tabWidth),
       indentUnit.of(indentation === 'tabs' ? '\t' : ' '.repeat(tabWidth)),
@@ -215,6 +226,7 @@
     requested = file.forceText ? encoding : 'auto',
     forced = !!file.forceText,
   ) {
+    if (!filesEnabled) return;
     saves.cancel();
     controller?.abort();
     const request = new AbortController();
@@ -234,7 +246,7 @@
     let preview: EditorView | undefined;
     let waiting = '';
     let frame = 0;
-    let previewLines = browserSettings.editor.previewLines;
+    let previewLines = browserSettings.editor.preview_lines;
     function paint() {
       frame = 0;
       if (disposed || request.signal.aborted || !waiting) return;
@@ -360,11 +372,11 @@
                 update.state.field(newlineState)
             ) {
               changed();
-              if (browserSettings.editor.autoSave) {
+              if (browserSettings.editor.auto_save) {
                 clearTimeout(autoSaveTimer);
                 autoSaveTimer = setTimeout(() => {
                   if (
-                    browserSettings.editor.autoSave &&
+                    browserSettings.editor.auto_save &&
                     file.dirty &&
                     !file.externalChanged &&
                     !conflict
@@ -604,7 +616,10 @@
         message={t('editorFileMissing')}
         tone="warning"
       />{/if}
-    {#if !file.node.online}<EditorNotice
+    {#if !filesEnabled}<EditorNotice
+        message={t('fileManagerDisabled')}
+        tone="warning"
+      />{:else if !file.node.online}<EditorNotice
         message={t('editorOffline')}
         tone="warning"
       />{/if}

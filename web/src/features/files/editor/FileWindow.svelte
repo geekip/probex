@@ -20,6 +20,7 @@
 
 <script lang="ts">
   import { tick } from 'svelte';
+  import { allows } from '@/features/nodes/types';
   import { SvelteMap } from 'svelte/reactivity';
   import { sortableTabs, reorderTabs } from '@/shared/tab-sort';
   import { scrollTabs } from '@/shared/tab-scroll';
@@ -89,13 +90,16 @@
     content = $state<HTMLDivElement | null>(null);
   const style = $derived(browserSettings.editor);
   function changeStyle<
-    Key extends 'lineNumbers' | 'wordWrap' | 'fontSize' | 'palette',
+    Key extends 'line_numbers' | 'word_wrap' | 'font_size' | 'palette',
   >(key: Key, value: (typeof style)[Key]) {
     void saveSettings({ browser: { editor: { [key]: value } } }).catch(
       (failure: Error) => onerror(failure.message),
     );
   }
   let saveAs = $state<{ file: OpenedFile; editor: FileEditor }>();
+  $effect(() => {
+    if (saveAs && !allows(saveAs.file.node, 'file_manager')) saveAs = undefined;
+  });
   let rectangle = $state({
     x: Math.max(8, (innerWidth - 920) / 2),
     y: Math.max(8, (innerHeight - 640) / 2),
@@ -142,6 +146,7 @@
   });
   function canReload(file: OpenedFile) {
     return (
+      allows(file.node, 'file_manager') &&
       file.node.online &&
       !file.loading &&
       !file.saving &&
@@ -159,7 +164,7 @@
     } else previews.get(id)?.reload();
   }
   function download(file = current) {
-    if (file)
+    if (file && allows(file.node, 'file_manager'))
       void manager
         .download(file.node, [file.entry])
         .catch((failure) => onerror(failure.message));
@@ -234,10 +239,14 @@
     const actions: Actions = {};
     if (!current) return actions;
     if (status?.canSave) actions.save = () => void editor?.save();
-    if (status?.canSaveAs) actions.saveAs = openSaveAs;
-    if (status?.loaded) actions.searchEditor = () => editor?.search();
+    if (status?.canSaveAs) actions.save_as = openSaveAs;
+    if (status?.loaded) actions.search_editor = () => editor?.search();
     if (canReload(current)) actions.reloadEditor = () => reload(current.id);
-    if (current.node.online && !current.link?.pending)
+    if (
+      allows(current.node, 'file_manager') &&
+      current.node.online &&
+      !current.link?.pending
+    )
       actions.downloadEditor = download;
     return actions;
   });
@@ -255,7 +264,7 @@
       (isMac() ? event.metaKey : event.ctrlKey) &&
       !event.shiftKey &&
       !event.altKey &&
-      Object.hasOwn(browserSettings.shortcuts, 'searchEditor')
+      Object.hasOwn(browserSettings.shortcuts, 'search_editor')
     ) {
       event.stopPropagation();
       return;
@@ -326,13 +335,13 @@
       bind:pinned
       bind:maximized
       bind:wrapLines={
-        () => style.wordWrap, (value) => changeStyle('wordWrap', value)
+        () => style.word_wrap, (value) => changeStyle('word_wrap', value)
       }
       bind:showLineNumbers={
-        () => style.lineNumbers, (value) => changeStyle('lineNumbers', value)
+        () => style.line_numbers, (value) => changeStyle('line_numbers', value)
       }
       bind:fontSize={
-        () => style.fontSize, (value) => changeStyle('fontSize', value)
+        () => style.font_size, (value) => changeStyle('font_size', value)
       }
       {onminimize}
       onclose={closeWindow}
@@ -432,7 +441,9 @@
       aria-labelledby={`file-tab-${file.id}`}
       hidden={file.id !== current?.id}
     >
-      {#if file.link?.pending}
+      {#if !allows(file.node, 'file_manager') && !(file.kind === 'text' && file.dirty)}
+        <EditorEmptyState icon={Lock} message={t('fileManagerDisabled')} />
+      {:else if file.link?.pending}
         {#if file.link.error}<FileLoadFeedback
             error={file.link.error}
             onretry={() => reload(file.id)}
@@ -449,9 +460,9 @@
                 }
               }
               {file}
-              wrapLines={style.wordWrap}
-              showLineNumbers={style.lineNumbers}
-              fontSize={style.fontSize}
+              wrapLines={style.word_wrap}
+              showLineNumbers={style.line_numbers}
+              fontSize={style.font_size}
               active={shown && file.id === current?.id}
               {onrequestconfirm}
               {onerror}
@@ -521,7 +532,9 @@
           class="icon-button"
           aria-label={t('download')}
           title={t('download')}
-          disabled={!current.node.online || current.link?.pending}
+          disabled={!allows(current.node, 'file_manager') ||
+            !current.node.online ||
+            current.link?.pending}
           onclick={() => download()}
         >
           <Download size={14} />

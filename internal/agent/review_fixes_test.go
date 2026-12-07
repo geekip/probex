@@ -29,9 +29,9 @@ func TestAgentEntryNeverFollowsRedirects(t *testing.T) {
 	ws := strings.Replace(entry.URL, "http", "ws", 1) + "/agent"
 	checks := map[string]func() error{
 		"registration": func() error {
-			return Run(ctx, Config{Server: entry.URL, Name: "sample", State: filepath.Join(t.TempDir(), "id")})
+			return Run(ctx, Config{Server: entry.URL, ConfigPath: filepath.Join(t.TempDir(), "id")})
 		},
-		"control": func() error { return Run(ctx, Config{Server: ws, State: filepath.Join(t.TempDir(), "id")}) },
+		"control": func() error { return Run(ctx, Config{Server: ws, ConfigPath: filepath.Join(t.TempDir(), "id")}) },
 	}
 	for name, check := range checks {
 		t.Run(name, func(t *testing.T) {

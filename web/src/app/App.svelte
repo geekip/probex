@@ -5,7 +5,8 @@
     createWorkspaceConnection,
     provideWorkspace,
   } from '@/shared/workspace.svelte';
-  import { onMount, untrack } from 'svelte';
+  import { onMount } from 'svelte';
+  import { SvelteMap } from 'svelte/reactivity';
   import {
     RotateCw,
     Search,
@@ -16,9 +17,10 @@
     Plus,
     Braces,
     FolderInput,
+    SquareTerminal,
   } from '@lucide/svelte';
   import { api, ApiError, onUnauthorized } from '@/shared/api';
-  import type { Node } from '@/features/nodes/types';
+  import { allows, type Node } from '@/features/nodes/types';
   import {
     preferences,
     dark,
@@ -28,7 +30,7 @@
   } from '@/shared/settings.svelte';
   import SettingsMenu from './SettingsMenu.svelte';
   import SecurityDialog from './settings/SecurityDialog.svelte';
-  import { loadSettings } from './settings/preferences.svelte';
+  import { browserSettings, loadSettings } from './settings/preferences.svelte';
   import WorkspaceTabs from './WorkspaceTabs.svelte';
   import SearchPopover from '@/shared/components/SearchPopover.svelte';
   import ResizableColumns from './ResizableColumns.svelte';
@@ -55,7 +57,15 @@
   import { formFields } from '@/shared/form-fields.svelte';
   import { provideNotice, type Tone } from '@/shared/notice';
 
-  const workspace = provideWorkspace(createWorkspaceConnection());
+  const workspace = provideWorkspace(
+    createWorkspaceConnection(() => {
+      if (!loggedIn) {
+        access = 'ready';
+        dismissNotice();
+        applyRoute();
+      }
+    }),
+  );
   provideNotice(notify);
   const transfers = createTransfers(workspace, notify);
   const loginFields = formFields();
@@ -96,6 +106,7 @@
     );
   }
   function openFile(node: Node, entry: FileEntry) {
+    if (!allows(node, 'file_manager')) return;
     const normalize = (path: string) =>
       node.info.os === 'windows' ? path.toLowerCase() : path;
     const existing = openedFiles.find(
@@ -125,6 +136,7 @@
     if (link) void resolveFile(openedFiles.at(-1)!);
   }
   async function resolveFile(file: OpenedFile) {
+    if (!allows(file.node, 'file_manager')) return;
     const link = file.link!;
     file.loading = true;
     link.error = undefined;
@@ -249,27 +261,32 @@
           void loadSettings().catch((error: Error) => notify(error.message));
         },
       );
-      untrack(() => {
-        void workspace.connect().catch((error: Error) => notify(error.message));
-      });
       return () => {
         unsubscribe();
         unsubscribeFiles();
         unsubscribeSettings();
         transfers.clear();
-        workspace.close();
       };
     }
   });
   type Tab = { id: string; name: string };
-  let loggedIn = $state(false);
-  let checking = $state(true);
+  let access = $state<
+    | 'checking'
+    | 'anonymous'
+    | 'connecting'
+    | 'disconnected'
+    | 'ready'
+    | 'unavailable'
+  >('checking');
+  const loggedIn = $derived(access === 'ready');
   let password = $state('');
   let loginChallenge = $state('');
   let signingIn = $state(false);
   let nodes = $state<Node[]>([]);
   let tabs = $state<Tab[]>([]);
-  let active = $state('');
+  let pathname = $state(location.pathname);
+  let nodeList = $state<'loading' | 'ready' | 'error'>('loading');
+  const active = $derived(/^\/node\/(0|[1-9]\d*)$/.exec(pathname)?.[1] ?? '');
   let joining = $state(false);
   let joinNode = $state<Node | undefined>();
   let renaming = $state<Node | null>(null);
@@ -283,7 +300,7 @@
     Number(localStorage.getItem('probex.info-width')) || 360,
   );
   let viewportWidth = $state(innerWidth);
-  let terminals = new Map<string, Terminal>();
+  const terminals = new SvelteMap<string, Terminal>();
   let refreshing = false;
   let refreshAll = false;
   const pendingNodes = new Set<string>();
@@ -317,9 +334,12 @@
     pendingNodes.clear();
     refreshAll = false;
     refreshing = false;
-    loggedIn = false;
+    workspace.close();
+    access = 'anonymous';
+    loginChallenge = '';
     tabs = [];
-    active = '';
+    nodeList = 'loading';
+    showLogin(keepEditor);
     joining = false;
     joinNode = undefined;
     renaming = null;
@@ -379,13 +399,17 @@
         await rpc('nodes.remove', { node: node.id });
         transfers.removeNode(node.id);
         openedFiles = openedFiles.filter((file) => file.node.id !== node.id);
-        closeTab(node.id);
+        closeTabs([node.id]);
         await refresh(node.id);
       },
     });
   }
   function mergeNode(current: Node, next: Node) {
     const { info } = current;
+    if (allows(current, 'file_manager') && !allows(next, 'file_manager')) {
+      transfers.removeNode(current.id);
+      if (clipboard.nodeID === current.id) clipboard.entries = [];
+    }
     const { errors, ...data } = next.info;
     if (errors && info.errors) updateFields(info.errors, errors);
     updateFields(info, {
@@ -427,7 +451,9 @@
           const snapshot = await rpc<Node[]>('nodes.list', { signal });
           if (signal.aborted) return;
           nodes = reconcileRows(nodes, snapshot, (node) => node.id, mergeNode);
+          nodeList = 'ready';
           syncNodes();
+          applyRoute();
         } else {
           const ids = [...pendingNodes];
           pendingNodes.clear();
@@ -459,17 +485,30 @@
         }
       }
     } catch (error) {
-      if (!signal.aborted) notify((error as Error).message);
+      if (!signal.aborted) {
+        if (nodeList === 'loading') nodeList = 'error';
+        notify((error as Error).message);
+      }
     } finally {
       if (!signal.aborted) refreshing = false;
     }
   }
   function syncNodes() {
-    for (const id of new Set(transfers.tasks.map((task) => task.nodeID)))
-      if (!nodes.some((node) => node.id === id)) transfers.removeNode(id);
+    if (
+      clipboard.entries.length &&
+      !nodes.some((node) => node.id === clipboard.nodeID)
+    )
+      clipboard.entries = [];
     for (const task of transfers.tasks) {
       const node = nodes.find((node) => node.id === task.nodeID);
-      if (node) task.nodeName = node.name;
+      if (!node) transfers.removeNode(task.nodeID);
+      else task.nodeName = node.name;
+      const copyFrom = task.copyFrom;
+      if (copyFrom) {
+        const source = nodes.find((node) => node.id === copyFrom.id);
+        if (!source) transfers.removeNode(copyFrom.id);
+        else copyFrom.name = source.name;
+      }
     }
     for (const file of openedFiles) {
       const node = nodes.find((node) => node.id === file.node.id);
@@ -481,19 +520,25 @@
         file.node.online = false;
       }
     }
-    for (const tab of [...tabs]) {
+    const removed: string[] = [];
+    for (const tab of tabs) {
       const node = nodes.find((node) => node.id === tab.id);
       if (node) tab.name = node.name;
       else {
         transfers.removeNode(tab.id);
-        closeTab(tab.id);
+        removed.push(tab.id);
       }
     }
+    closeTabs(removed);
   }
   async function finishLogin() {
-    await workspace.connect();
-    loggedIn = true;
-    dismissNotice();
+    access = 'connecting';
+    try {
+      await workspace.connect();
+    } catch {
+      // A confirmed expiry or logout already moved the page back to sign-in.
+      if (access === 'connecting') access = 'disconnected';
+    }
   }
   async function login(event: SubmitEvent) {
     event.preventDefault();
@@ -539,22 +584,75 @@
       },
     });
   }
-  function openNode(node: Node) {
-    if (!tabs.some((tab) => tab.id === node.id))
-      tabs = [...tabs, { id: node.id, name: node.name }];
-    active = node.id;
+  function navigate(path: string, replace = false, returnNode = '') {
+    if (path !== location.pathname || returnNode) {
+      const state = returnNode ? { probexNode: returnNode } : null;
+      if (replace) history.replaceState(state, '', path);
+      else history.pushState(state, '', path);
+    }
+    pathname = path;
   }
-  function closeTab(id: string) {
-    const index = tabs.findIndex((tab) => tab.id === id);
-    tabs = tabs.filter((tab) => tab.id !== id);
-    if (active === id)
-      active = tabs[Math.min(index, tabs.length - 1)]?.id || '';
-    terminals.delete(id);
+  function showLogin(rememberNode: boolean) {
+    if (pathname !== '/login')
+      navigate('/login', true, rememberNode ? active : '');
+    else if (!rememberNode) history.replaceState(null, '', '/login');
+  }
+  function applyRoute() {
+    if (access === 'anonymous') {
+      showLogin(true);
+      return;
+    }
+    if (!loggedIn) return;
+    if (pathname === '/login') {
+      const id = history.state?.probexNode;
+      navigate(
+        typeof id === 'string' && /^(0|[1-9]\d*)$/.test(id)
+          ? `/node/${id}`
+          : '/',
+        true,
+      );
+    }
+    if (!active) {
+      if (pathname !== '/') navigate('/', true);
+      return;
+    }
+    if (nodeList !== 'ready' || tabs.some((tab) => tab.id === active)) return;
+    const node = nodes.find((node) => node.id === active);
+    if (node) tabs = [...tabs, { id: node.id, name: node.name }];
+    else {
+      navigate('/', true);
+      notify(t('nodeNotFound'), 'warning');
+    }
+  }
+  function visit(path: string) {
+    navigate(path);
+    applyRoute();
+  }
+  function follow(event: MouseEvent, path: string) {
+    if (
+      event.button ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    )
+      return;
+    event.preventDefault();
+    visit(path);
+  }
+  function closeTabs(ids: string[]) {
+    let next = active;
+    for (const id of ids) {
+      const index = tabs.findIndex((tab) => tab.id === id);
+      if (index < 0) continue;
+      tabs.splice(index, 1);
+      if (next === id) next = tabs[Math.min(index, tabs.length - 1)]?.id ?? '';
+      terminals.delete(id);
+    }
+    if (next !== active) navigate(next ? `/node/${next}` : '/', true);
   }
   function requestCloseTabs(ids: string[]) {
-    const close = () => {
-      for (const id of ids) closeTab(id);
-    };
+    const close = () => closeTabs(ids);
     if (ids.some((id) => terminals.get(id)?.hasSession())) {
       requestConfirmation({
         title: 'closeTabs',
@@ -578,21 +676,36 @@
   });
   onMount(() => {
     onUnauthorized(() => {
-      if (loggedIn) {
+      if (
+        access === 'ready' ||
+        access === 'connecting' ||
+        access === 'disconnected'
+      ) {
         reset(true);
         notify(t('sessionExpired'), 'warning');
       }
     });
-    void workspace
-      .connect()
-      .then(() => {
-        loggedIn = true;
+    const { signal } = nodeRequests;
+    void api<{ authenticated: boolean }>('session', { signal })
+      .then(({ authenticated }) => {
+        if (signal.aborted) return;
+        if (authenticated) return finishLogin();
+        access = 'anonymous';
+        showLogin(true);
       })
       .catch((error) => {
-        if (!(error instanceof ApiError && error.status === 401))
-          notify((error as Error).message);
-      })
-      .finally(() => (checking = false));
+        if (signal.aborted) return;
+        access =
+          error instanceof ApiError && error.status === 401
+            ? 'anonymous'
+            : 'unavailable';
+        if (access === 'anonymous') showLogin(true);
+      });
+    function onPopState() {
+      pathname = location.pathname;
+      applyRoute();
+    }
+    window.addEventListener('popstate', onPopState);
     const media = matchMedia('(prefers-color-scheme: dark)');
     const themeChange = () => (preferences.dark = media.matches);
     const languageChange = () =>
@@ -600,14 +713,17 @@
     media.addEventListener('change', themeChange);
     window.addEventListener('languagechange', languageChange);
     return () => {
+      workspace.close();
       nodeRequests.abort();
       clearTimeout(dismissTimer);
       media.removeEventListener('change', themeChange);
       window.removeEventListener('languagechange', languageChange);
+      window.removeEventListener('popstate', onPopState);
     };
   });
 </script>
 
+<svelte:head><title>{browserSettings.title}</title></svelte:head>
 <svelte:window bind:innerWidth={viewportWidth} />
 
 {#snippet workspaceTools(labeled = false)}
@@ -627,7 +743,7 @@
         </span>{/if}
     </button>
     <button
-      id="transfer-window-trigger"
+      id={labeled || active ? 'transfer-window-trigger' : undefined}
       class="icon-button workspace-tool transfer-trigger"
       aria-label={t('fileTransfers')}
       title={t('fileTransfers')}
@@ -649,15 +765,41 @@
   <Feedback {...notice} placement="toast" ondismiss={dismissNotice} />
 {/if}
 
-{#if checking}<main class="checking">
+{#if access === 'checking' || access === 'connecting' || (loggedIn && active && nodeList === 'loading')}<main
+    class="checking"
+    aria-busy="true"
+    aria-label={t(access === 'connecting' ? 'managementConnecting' : 'loading')}
+  >
     <LoaderCircle class="spin" size={16} aria-hidden="true" />
-    <span>Probex</span>
+    <span>{browserSettings.title}</span>
   </main>
-{:else if !loggedIn}
+{:else if access === 'disconnected' || access === 'unavailable'}
+  <main class="connection-screen">
+    <div class="login-card">
+      <h1>{browserSettings.title}</h1>
+      <p class="login-help" role="status">
+        {t(
+          access === 'unavailable'
+            ? 'sessionCheckFailed'
+            : 'managementReconnecting',
+        )}
+      </p>
+      {#if access === 'unavailable'}
+        <button class="primary-button" onclick={() => location.reload()}>
+          {t('retryLoad')}<RotateCw size={16} aria-hidden="true" />
+        </button>
+      {:else}
+        <button class="primary-button" onclick={logout}>
+          {t('logout')}<ArrowRight size={16} aria-hidden="true" />
+        </button>
+      {/if}
+    </div>
+  </main>
+{:else if access === 'anonymous'}
   <main class="login-screen">
     <div class="login-card">
       <div class="login-heading">
-        <h1>Probex</h1>
+        <h1>{browserSettings.title}</h1>
         <SettingsMenu {loggedIn} onlogout={logout} />
       </div>
       <form
@@ -697,7 +839,7 @@
       </form>
       <p id="login-help" class="login-help">{t('loginHelp')}</p>
     </div>
-    <span class="login-footer">PROBEX / INFRASTRUCTURE</span>
+    <span class="login-footer">{browserSettings.title} / INFRASTRUCTURE</span>
   </main>
   {#if loginChallenge}
     <SecurityDialog
@@ -706,11 +848,11 @@
       oncomplete={finishLogin}
     />
   {/if}
-{:else if tabs.length === 0}
+{:else if !active || !tabs.length}
   <main class="overview">
     <div class="overview-heading">
       <div class="overview-brand">
-        <h1 class="wordmark">Probex</h1>
+        <h1 class="wordmark">{browserSettings.title}</h1>
       </div>
       <SettingsMenu {loggedIn} onlogout={logout} />
     </div>
@@ -753,10 +895,11 @@
           </thead><tbody>
             {#each visible as node (node.id)}<tr data-node-id={node.id}>
                 <td>
-                  <button
+                  <a
+                    href={`/node/${node.id}`}
                     class="node-link"
                     title={node.name}
-                    onclick={() => openNode(node)}
+                    onclick={(event) => follow(event, `/node/${node.id}`)}
                   >
                     <span class="device-icon">
                       <NodeIcon os={node.info.os} size={17} fallback="server" />
@@ -770,7 +913,7 @@
                         {node.info.hostname || '—'}
                       </small>
                     </span>
-                  </button>
+                  </a>
                 </td><td>
                   <span
                     class="node-badge"
@@ -813,8 +956,9 @@
       </div>
     </section>
   </main>
-{:else}
-  <main class="terminal-workspace">
+{/if}
+{#if loggedIn && tabs.length}
+  <main class="terminal-workspace" hidden={!active}>
     <ResizableColumns
       class="workspace-columns"
       bind:size={sidebarWidth}
@@ -827,7 +971,15 @@
     >
       {#snippet first()}<aside class="sidebar">
           <div class="brand-area">
-            <span class="wordmark">Probex</span>
+            <a
+              class="wordmark"
+              href="/"
+              title={browserSettings.title}
+              aria-label={t('overview')}
+              onclick={(event) => follow(event, '/')}
+            >
+              {browserSettings.title}
+            </a>
             <SettingsMenu {loggedIn} onlogout={logout} />
           </div>
           <div class="sidebar-heading">
@@ -865,9 +1017,10 @@
                 onremove={removeNode}
                 onreview={reviewNode}
               >
-                <button
+                <a
+                  href={`/node/${node.id}`}
                   class="sidebar-node-name"
-                  onclick={() => openNode(node)}
+                  onclick={(event) => follow(event, `/node/${node.id}`)}
                 >
                   <span
                     class="status-dot"
@@ -878,7 +1031,7 @@
                   </span><span class="sr-only">
                     {t(node.status)}
                   </span>
-                </button>
+                </a>
               </NodeMenu>{/each}
           </div>
         </aside>
@@ -889,7 +1042,10 @@
             <WorkspaceTabs
               bind:tabs
               {nodes}
-              bind:active
+              {active}
+              disconnected={(id) =>
+                terminals.get(id)?.hasDisconnectedPane() ?? false}
+              onselect={(id) => visit(`/node/${id}`)}
               onclose={requestCloseTabs}
               onreload={(id) => terminals.get(id)?.reload()}
             />
@@ -918,20 +1074,30 @@
                   stacked={viewportWidth <= 900}
                 >
                   {#snippet first()}<div class="workspace-terminal">
-                      <Terminal
-                        nodeID={tab.id}
-                        name={tab.name}
-                        active={active === tab.id}
-                        online={node.online}
-                        onerror={notify}
-                        onrequestconfirm={requestConfirmation}
-                        bind:this={
-                          () => terminals.get(tab.id),
-                          (value) => {
-                            if (value) terminals.set(tab.id, value);
+                      {#if allows(node, 'terminal')}<Terminal
+                          nodeID={tab.id}
+                          name={tab.name}
+                          active={active === tab.id}
+                          online={node.online}
+                          onerror={notify}
+                          onrequestconfirm={requestConfirmation}
+                          bind:this={
+                            () => terminals.get(tab.id),
+                            (value) => {
+                              if (value) terminals.set(tab.id, value);
+                              else terminals.delete(tab.id);
+                            }
                           }
-                        }
-                      />
+                        />{:else}
+                        <div class="terminal-disabled" role="status">
+                          <SquareTerminal
+                            size={36}
+                            strokeWidth={1.4}
+                            aria-hidden="true"
+                          />
+                          <span>{t('terminalDisabled')}</span>
+                        </div>
+                      {/if}
                     </div>
                   {/snippet}
                   {#snippet second()}

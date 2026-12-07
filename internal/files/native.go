@@ -16,6 +16,7 @@ import (
 type Request struct {
 	Text        *TextOptions `json:"text,omitempty"`
 	Op          string       `json:"op"`
+	SourceNode  string       `json:"source_node,omitempty"`
 	Path        string       `json:"path,omitempty"`
 	Destination string       `json:"destination,omitempty"`
 	Target      string       `json:"target,omitempty"`
@@ -128,7 +129,7 @@ func (s *Service) execute(ctx context.Context, req Request, body io.Reader) (out
 		var u Upload
 		u, err = s.createUpload(req.Owner, *req.Upload)
 		out.Upload = &u
-	case "upload.write", "upload.status", "upload.commit", "upload.cancel":
+	case "upload.write", "upload.status", "upload.prepare", "upload.commit", "upload.cancel":
 		var u Upload
 		u, err = s.uploadOp(ctx, req, body)
 		out.Upload = &u
@@ -191,6 +192,12 @@ func (s *Service) Serve(ctx context.Context, stream io.ReadWriter) error {
 		return err
 	}
 	switch req.Op {
+	case "directory.receive":
+		reply, err := receiveDirectory(ctx, req.Path, req.KeepBoth, stream)
+		if err != nil {
+			reply = Reply{Failure: fileFailure(err)}
+		}
+		return protocol.WriteFrameJSON(stream, reply)
 	case "text.read":
 		return s.streamText(ctx, req, stream)
 	case "list":

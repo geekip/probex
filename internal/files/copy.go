@@ -106,15 +106,16 @@ func copyEntry(ctx context.Context, from, to string, keepBoth bool) (target stri
 	if err != nil {
 		return "", err
 	}
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
+	return publishCopiedEntry(ctx, destination, to, info.IsDir(), keepBoth)
+}
+
+func publishCopiedEntry(ctx context.Context, from, to string, directory, keepBoth bool) (string, error) {
 	for i := 0; ; i++ {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		candidate := numberedPath(to, info.IsDir(), i)
-		err := renameExclusive(destination, candidate)
+		candidate := numberedPath(to, directory, i)
+		err := renameExclusive(from, candidate)
 		if err == nil || !keepBoth || !errors.Is(err, os.ErrExist) {
 			return candidate, err
 		}

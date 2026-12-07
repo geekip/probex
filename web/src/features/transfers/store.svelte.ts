@@ -2,7 +2,7 @@ import { rpc } from '@/shared/rpc';
 import type { Notify } from '@/shared/notice';
 import type { WorkspaceConnection } from '@/shared/workspace.svelte';
 import { untrack } from 'svelte';
-import type { Node } from '@/features/nodes/types';
+import { allows, type Node } from '@/features/nodes/types';
 import { FileError, parentPath, type FileEntry } from '@/features/files/api';
 import { exchangeFile } from '@/features/files/stream';
 import { language, t } from '@/shared/settings.svelte';
@@ -17,10 +17,12 @@ export type Transfer = {
   relative: string;
   size: number;
   offset: number;
-  state: 'running' | 'queued' | 'paused' | 'failed' | 'completed';
+  state: 'running' | 'queued' | 'paused' | 'failed' | 'completed' | 'browser';
   error: string;
   file?: File;
-  source?: string;
+  downloadPath?: string;
+  copyFrom?: { id: string; name: string; path: string };
+  destinationPath?: string;
   serverID?: string;
   owner?: string;
   overwrite: boolean;
@@ -43,7 +45,7 @@ export function createTransfers(
     if (connected && !available)
       untrack(() => {
         for (const task of tasks)
-          if (!['completed', 'failed'].includes(task.state)) {
+          if (!['completed', 'browser', 'failed'].includes(task.state)) {
             task.state = 'failed';
             task.error = t('fileSessionEnded');
             task.controller?.abort();
@@ -129,6 +131,7 @@ export function createTransfers(
     }
     const result = await call({ op: 'upload.commit', id: task.serverID });
     if (result.state !== 'completed') throw new Error(t('transferFailed'));
+    task.destinationPath = result.path;
     task.offset = result.offset;
     complete(task);
   }
@@ -148,7 +151,7 @@ export function createTransfers(
       transport: 'http' | 'websocket';
     }>('downloads.create', {
       node: task.nodeID,
-      params: { path: task.source },
+      params: { path: task.downloadPath },
     });
     task.serverID = grant.id;
     task.size = grant.size;
@@ -162,7 +165,8 @@ export function createTransfers(
         `/api/downloads/${grant.id}?${new URLSearchParams({ file_session: task.owner!, lang: language() })}`,
         task.relative,
       );
-      tasks = tasks.filter((item) => item !== task);
+      task.state = 'browser';
+      task.serverID = undefined;
       return;
     }
     const parts: ArrayBuffer[] = [];
@@ -209,9 +213,25 @@ export function createTransfers(
     const controller = new AbortController();
     task.controller = controller;
     try {
-      task.owner = await session();
+      task.owner = task.file ? await connect() : await session();
       if (task.cancelled || task.state === 'paused') return;
-      if (task.source) await receive(task, controller.signal);
+      if (task.copyFrom) {
+        const reply = await exchangeFile(
+          task.nodeID,
+          {
+            op: 'node.copy',
+            path: task.copyFrom.path,
+            source_node: task.copyFrom.id,
+            destination: task.target,
+          },
+          { owner: task.owner, signal: controller.signal },
+        );
+        if (!reply.path) throw new Error(t('transferFailed'));
+        task.destinationPath = reply.path;
+        task.size = reply.size ?? task.size;
+        task.offset = task.size;
+        complete(task);
+      } else if (task.downloadPath) await receive(task, controller.signal);
       else await upload(task, controller.signal);
     } catch (error) {
       if (task.cancelled || task.state === 'paused') return;
@@ -233,64 +253,75 @@ export function createTransfers(
         .filter((task) => task.busy || task.state === 'running')
         .map((task) => task.nodeID),
     );
-    let receiving = tasks.some((task) => task.source && task.busy);
+    let receiving = tasks.some((task) => task.downloadPath && task.busy);
     for (const task of tasks)
       if (
         !task.cancelled &&
         task.state === 'queued' &&
-        !(task.source && receiving) &&
+        !(task.downloadPath && receiving) &&
         !occupied.has(task.nodeID)
       ) {
         task.state = 'running';
         task.busy = true;
         occupied.add(task.nodeID);
-        if (task.source) receiving = true;
+        if (task.downloadPath) receiving = true;
         task.operation = run(task);
       }
   }
-  async function enqueue(node: Node, target: string, files: PickedFile[]) {
+  function enqueue(node: Node, target: string, files: PickedFile[]) {
+    if (!allows(node, 'file_manager')) return;
     if (!target) {
       notify(t('chooseDirectory'), 'warning');
       return;
     }
-    const added = files.map(({ file, relative, overwrite = false }) => ({
-      ...make(node, target, relative, file.size),
-      file,
-      overwrite,
-    }));
-    tasks = [...tasks, ...added];
-    visible = true;
-    try {
-      await connect();
-      pump();
-    } catch (error) {
-      for (const task of added) {
-        task.state = 'failed';
-        task.error = (error as Error).message;
-      }
-    }
+    queue(
+      files.map(({ file, relative, overwrite = false }) => ({
+        ...make(node, target, relative, file.size),
+        file,
+        overwrite,
+      })),
+    );
   }
-  async function download(node: Node, entries: FileEntry[]) {
-    await session();
-    const added = entries.map((entry) => ({
-      ...make(
-        node,
-        parentPath(entry.path, node.info.os === 'windows'),
-        entry.name,
-        entry.size ?? 0,
-      ),
-      source: entry.path,
-    }));
+  function queue(added: Transfer[]) {
     tasks = [...tasks, ...added];
     visible = true;
     pump();
+  }
+  function copy(
+    source: Pick<Node, 'id' | 'name'>,
+    node: Node,
+    target: string,
+    entries: FileEntry[],
+  ) {
+    if (!allows(node, 'file_manager')) return;
+    queue(
+      entries.map((entry) => ({
+        ...make(node, target, entry.name, entry.size ?? 0),
+        copyFrom: { id: source.id, name: source.name, path: entry.path },
+      })),
+    );
+  }
+  async function download(node: Node, entries: FileEntry[]) {
+    await session();
+    if (!allows(node, 'file_manager')) return;
+    queue(
+      entries.map((entry) => ({
+        ...make(
+          node,
+          parentPath(entry.path, node.info.os === 'windows'),
+          entry.name,
+          entry.size ?? 0,
+        ),
+        downloadPath: entry.path,
+      })),
+    );
   }
   async function pause(task: Transfer) {
     if (task.state === 'queued') {
       task.state = 'paused';
       return;
     }
-    if (task.state !== 'running') return;
+    if (task.state !== 'running' || task.copyFrom) return;
     task.state = 'paused';
     if (task.serverID) task.controller?.abort();
     pump();
@@ -304,7 +335,7 @@ export function createTransfers(
   async function release(task: Transfer) {
     if (task.serverID && task.owner === connection.owner) {
       try {
-        if (task.source)
+        if (task.downloadPath)
           await rpc('downloads.cancel', { target: task.serverID });
         else
           await exchangeFile(
@@ -325,7 +356,7 @@ export function createTransfers(
   }
   async function cancel(task: Transfer) {
     task.cancelled = true;
-    if (task.serverID) task.controller?.abort();
+    if (task.copyFrom || task.serverID) task.controller?.abort();
     try {
       if (task.busy) await task.operation;
       await release(task);
@@ -362,11 +393,13 @@ export function createTransfers(
     await Promise.all(removing.map(cancel));
   }
   function removeNode(id: string) {
-    for (const task of tasks.filter((t) => t.nodeID === id)) {
+    const belongs = (task: Transfer) =>
+      task.nodeID === id || task.copyFrom?.id === id;
+    for (const task of tasks.filter(belongs)) {
       task.cancelled = true;
       task.controller?.abort();
     }
-    tasks = tasks.filter((t) => t.nodeID !== id);
+    tasks = tasks.filter((task) => !belongs(task));
     pump();
   }
   return {
@@ -381,6 +414,7 @@ export function createTransfers(
     },
     clear,
     enqueue,
+    copy,
     download,
     pause,
     resume,

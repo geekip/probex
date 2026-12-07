@@ -16,6 +16,7 @@ import (
 )
 
 type Forward struct {
+	disabled   bool
 	ID         string    `json:"id"`
 	NodeID     string    `json:"node_id"`
 	NodeName   string    `json:"node_name"`
@@ -66,8 +67,22 @@ func validateForward(f *Forward) error {
 	}
 	return nil
 }
-func (s *Store) forwards(includeLocal bool) ([]Forward, error) {
-	rows, err := s.db.Query(`SELECT CAST(forwards.id AS TEXT),CAST(node_id AS TEXT),nodes.name,forwards.name,protocol,listen_addr,target_host,target_port,created_at FROM forwards JOIN nodes ON nodes.id=forwards.node_id WHERE node_id != 0 OR ? ORDER BY forwards.id`, includeLocal)
+
+const forwardingDisabled = "port forwarding is disabled on this agent"
+
+const forwardSelect = `SELECT CAST(forwards.id AS TEXT), CAST(node_id AS TEXT), nodes.name, forwards.name,
+    protocol, listen_addr, target_host, target_port, created_at,
+    coalesce(json_extract(nodes.body,'$.info.capabilities.forward'), 1) = 0
+    FROM forwards JOIN nodes ON nodes.id=forwards.node_id `
+
+func (s *Store) forwards(includeLocal bool, node string) ([]Forward, error) {
+	query := forwardSelect + "WHERE (node_id != 0 OR ?)"
+	args := []any{includeLocal}
+	if node != "" {
+		query += " AND node_id=?"
+		args = append(args, node)
+	}
+	rows, err := s.db.Query(query+" ORDER BY forwards.id", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -76,7 +91,7 @@ func (s *Store) forwards(includeLocal bool) ([]Forward, error) {
 	for rows.Next() {
 		var f Forward
 		var stamp string
-		if err := rows.Scan(&f.ID, &f.NodeID, &f.NodeName, &f.Name, &f.Protocol, &f.ListenAddr, &f.TargetHost, &f.TargetPort, &stamp); err != nil {
+		if err := rows.Scan(&f.ID, &f.NodeID, &f.NodeName, &f.Name, &f.Protocol, &f.ListenAddr, &f.TargetHost, &f.TargetPort, &stamp, &f.disabled); err != nil {
 			return nil, err
 		}
 		f.CreatedAt, err = time.Parse(time.RFC3339Nano, stamp)
@@ -97,22 +112,16 @@ func (s *Store) insertForward(f *Forward) error {
 	f.ID = strconv.FormatInt(id, 10)
 	return err
 }
-func (s *Store) deleteForward(id string) error {
-	r, err := s.db.Exec(`DELETE FROM forwards WHERE id=?`, id)
-	if err != nil {
-		return err
-	}
-	count, err := r.RowsAffected()
-	if err == nil && count == 0 {
-		return sql.ErrNoRows
-	}
-	return err
+func (s *Store) deleteForward(id string) (string, error) {
+	var node string
+	err := s.db.QueryRow(`DELETE FROM forwards WHERE id=? RETURNING node_id`, id).Scan(&node)
+	return node, err
 }
 
 func (s *Store) forward(id string) (Forward, error) {
 	var f Forward
 	var stamp string
-	err := s.db.QueryRow(`SELECT CAST(forwards.id AS TEXT),CAST(node_id AS TEXT),nodes.name,forwards.name,protocol,listen_addr,target_host,target_port,created_at FROM forwards JOIN nodes ON nodes.id=forwards.node_id WHERE forwards.id=?`, id).Scan(&f.ID, &f.NodeID, &f.NodeName, &f.Name, &f.Protocol, &f.ListenAddr, &f.TargetHost, &f.TargetPort, &stamp)
+	err := s.db.QueryRow(forwardSelect+"WHERE forwards.id=?", id).Scan(&f.ID, &f.NodeID, &f.NodeName, &f.Name, &f.Protocol, &f.ListenAddr, &f.TargetHost, &f.TargetPort, &stamp, &f.disabled)
 	if err != nil {
 		return f, err
 	}
@@ -253,7 +262,43 @@ func (s *Server) stopNodeForwards(nodeID string) {
 		r.stop(forwardSockets{})
 	}
 }
+
+// A disabled rule stays in SQLite so the same listener can resume when the
+// Agent enables forwarding. Serialize listener changes with edits and removal.
+func (s *Server) syncNodeForwards(node string) error {
+	s.forwardOpsMu.Lock()
+	defer s.forwardOpsMu.Unlock()
+	if s.lifetime.Err() != nil {
+		return nil
+	}
+	rules, err := s.store.forwards(s.config.LocalNode, node)
+	if err != nil {
+		return err
+	}
+	if len(rules) > 0 && rules[0].disabled {
+		s.stopNodeForwards(node)
+		return nil
+	}
+	s.forwardsMu.Lock()
+	defer s.forwardsMu.Unlock()
+	for _, f := range rules {
+		if s.forwards[f.ID] == nil {
+			sockets, err := listenForward(f, forwardSockets{})
+			s.startForward(f, sockets, err)
+		}
+	}
+	return nil
+}
 func (s *Server) forwardStatus(f Forward) Forward {
+	s.mu.Lock()
+	p := s.peers[f.NodeID]
+	online := p != nil
+	disabled := f.disabled || online && !p.capabilities.Allows("tcp")
+	s.mu.Unlock()
+	if disabled {
+		f.Status, f.Error = "disabled", forwardingDisabled
+		return f
+	}
 	r := s.forwards[f.ID]
 	f.Status = "ready"
 	if r == nil {
@@ -261,9 +306,6 @@ func (s *Server) forwardStatus(f Forward) Forward {
 		return f
 	}
 	f.Error = r.lastError
-	s.mu.Lock()
-	online := s.peers[f.NodeID] != nil
-	s.mu.Unlock()
 	if f.Error != "" {
 		f.Status = "target_error"
 	}
@@ -281,18 +323,14 @@ func (s *Server) forwardStatus(f Forward) Forward {
 func (s *Server) listForwards(node string) ([]Forward, error) {
 	s.forwardsMu.Lock()
 	defer s.forwardsMu.Unlock()
-	list, err := s.store.forwards(s.config.LocalNode)
+	list, err := s.store.forwards(s.config.LocalNode, node)
 	if err != nil {
 		return nil, err
 	}
-	result := []Forward{}
-
-	for _, f := range list {
-		if node == "" || node == f.NodeID {
-			result = append(result, s.forwardStatus(f))
-		}
+	for i := range list {
+		list[i] = s.forwardStatus(list[i])
 	}
-	return result, nil
+	return list, nil
 }
 func (s *Server) forwardWithStatus(node, id string) (Forward, error) {
 	s.forwardsMu.Lock()
@@ -344,6 +382,9 @@ func (s *Server) saveForward(id string, f Forward) (Forward, error) {
 	}
 	if n.Admission != "approved" {
 		return Forward{}, operationError(409, "invalid_forward", "node is not approved")
+	}
+	if !n.Info.Capabilities.Allows("tcp") {
+		return Forward{}, operationError(403, "forward_disabled", forwardingDisabled)
 	}
 	f.NodeID, f.NodeName = n.ID, n.Name
 	conflict, err := s.store.forwardConflict(f)
@@ -397,7 +438,7 @@ func (s *Server) removeForward(id string) error {
 	s.forwardOpsMu.Lock()
 	defer s.forwardOpsMu.Unlock()
 	s.forwardsMu.Lock()
-	err := s.store.deleteForward(id)
+	node, err := s.store.deleteForward(id)
 	run := s.forwards[id]
 	if err == nil {
 		delete(s.forwards, id)
@@ -408,7 +449,7 @@ func (s *Server) removeForward(id string) error {
 	}
 	if run != nil {
 		run.stop(forwardSockets{})
-		s.publishUpdate("forwards", run.config.NodeID, id)
 	}
+	s.publishUpdate("forwards", node, id)
 	return nil
 }

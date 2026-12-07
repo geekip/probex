@@ -121,7 +121,7 @@
       terminal?.paste(text);
       terminal?.focus();
     };
-    if (browserSettings.terminal.confirmPaste && /[\r\n]/.test(text))
+    if (browserSettings.terminal.confirm_paste && /[\r\n]/.test(text))
       onrequestconfirm({
         title: 'settingsPasteTitle',
         description: 'settingsPasteDescription',
@@ -140,6 +140,11 @@
   }
 
   let ended = false;
+  function statusLine(message: string, detail?: string) {
+    const reason = detail ? message + ': ' + detail : message;
+    const line = t('terminalReconnectLine').replace('{reason}', () => reason);
+    return `\x1b[0;31m[${line}]\x1b[0m`;
+  }
   function appearance() {
     const prefs = browserSettings.terminal;
     const isDark = dark();
@@ -147,10 +152,10 @@
       theme: terminalTheme(prefs.palette, isDark),
       minimumContrastRatio: isDark ? 1 : 4.5,
       fontFamily: prefs.font,
-      fontSize: prefs.fontSize,
-      lineHeight: prefs.lineHeight,
-      cursorStyle: prefs.cursorStyle,
-      cursorBlink: prefs.cursorBlink,
+      fontSize: prefs.font_size,
+      lineHeight: prefs.line_height,
+      cursorStyle: prefs.cursor_style,
+      cursorBlink: prefs.cursor_blink,
       scrollback: 3000,
     };
   }
@@ -200,7 +205,17 @@
       ? searchAddon.findPrevious(query)
       : searchAddon.findNext(query, { incremental });
   }
+  function focusActiveTerminal() {
+    if (
+      active &&
+      focused &&
+      !document.activeElement?.matches('.terminal-tab:focus-visible')
+    )
+      terminal?.focus();
+  }
+  let disposed = false;
   function connect() {
+    if (disposed) return;
     if (!online) {
       status = 'disconnected';
       onerror(t('nodeOffline'), 'warning');
@@ -226,15 +241,12 @@
                 }
                 resize();
                 sendSize();
-                if (focused) terminal?.focus();
+                focusActiveTerminal();
                 break;
               case 'term_exit':
                 ended = true;
                 terminal?.writeln(
-                  '\r\n[' +
-                    t('terminalEnded') +
-                    (message.error ? ': ' + message.error : '') +
-                    ']',
+                  '\r\n' + statusLine(t('terminalEnded'), message.error),
                 );
                 break;
               case 'term_input_ack':
@@ -260,14 +272,20 @@
               connect();
             } else {
               reloadPending = false;
-              if (!ended) terminal?.writeln('\r\n[' + t('disconnected') + ']');
+              if (!ended)
+                terminal?.writeln(
+                  '\r\n' +
+                    statusLine(t(online ? 'disconnected' : 'nodeOffline')),
+                );
             }
           },
         },
       );
     } catch (failure) {
       status = 'disconnected';
-      onerror((failure as Error).message);
+      terminal?.writeln(
+        '\r\n' + statusLine(t('disconnected'), (failure as Error).message),
+      );
     }
   }
   function sendInput() {
@@ -279,6 +297,9 @@
   }
   export function hasSession() {
     return status === 'connecting' || status === 'connected';
+  }
+  export function isDisconnected() {
+    return status === 'disconnected';
   }
   export function reload() {
     if (hasSession()) {
@@ -323,11 +344,11 @@
   }
   const terminalActions = $derived.by(() => {
     const actions: Actions = {
-      searchTerminal: () => void openSearch(),
-      clearTerminal: clear,
+      search_terminal: () => void openSearch(),
+      clear_terminal: clear,
     };
-    if (hasSelection) actions.copyTerminal = () => void copySelection();
-    if (status === 'connected') actions.pasteTerminal = () => void paste();
+    if (hasSelection) actions.copy_terminal = () => void copySelection();
+    if (status === 'connected') actions.paste_terminal = () => void paste();
     if (!splitDisabled && online) {
       actions.splitHorizontal = () => split('horizontal');
       actions.splitVertical = () => split('vertical');
@@ -342,13 +363,27 @@
     () => terminalActions,
   );
   function nativePasteKey(event: KeyboardEvent) {
-    const defaultPaste = defaultShortcut('pasteTerminal');
+    const defaultPaste = defaultShortcut('paste_terminal');
     return (
       keystroke(event) === defaultPaste &&
-      shortcut(browserSettings.shortcuts, 'pasteTerminal') === defaultPaste
+      shortcut(browserSettings.shortcuts, 'paste_terminal') === defaultPaste
     );
   }
   function handleKeydown(event: KeyboardEvent) {
+    if (
+      active &&
+      isDisconnected() &&
+      event.target instanceof Element &&
+      container.contains(event.target)
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) {
+        if (online) restart();
+        else onerror(t('nodeOffline'), 'warning');
+      }
+      return;
+    }
     if (active && !searchOpen && !contextMenuOpen && !nativePasteKey(event))
       terminalShortcuts(event);
   }
@@ -377,7 +412,7 @@
     if (visible) {
       void tick().then(() => {
         resize();
-        if (focus) terminal?.focus();
+        if (focus) focusActiveTerminal();
       });
     }
     if (!visible || !focused) searchOpen = false;
@@ -397,7 +432,7 @@
     const handlePaste = (event: ClipboardEvent) => {
       const text = event.clipboardData?.getData('text/plain');
       if (
-        !browserSettings.terminal.confirmPaste ||
+        !browserSettings.terminal.confirm_paste ||
         !text ||
         !/[\r\n]/.test(text)
       )
@@ -429,8 +464,9 @@
     const observer = new ResizeObserver(resize);
     observer.observe(container);
     if (online) connect();
-    else terminal.writeln(`[${t('nodeOffline')}]`);
+    else terminal.writeln(statusLine(t('nodeOffline')));
     return () => {
+      disposed = true;
       reloadPending = false;
       clearResizeTimer();
       terminalPane.removeEventListener('paste', handlePaste, true);
@@ -564,26 +600,26 @@
             if (searchRequested) {
               event.preventDefault();
               searchRequested = false;
-              terminalActions.searchTerminal?.();
+              terminalActions.search_terminal?.();
             }
           }}
         >
           <ContextMenu.Item
             class="menu-item"
-            disabled={!terminalActions.copyTerminal}
-            onSelect={() => terminalActions.copyTerminal?.()}
+            disabled={!terminalActions.copy_terminal}
+            onSelect={() => terminalActions.copy_terminal?.()}
           >
             <Copy size={14} />{t('copySelection')}<ShortcutHint
-              command="copyTerminal"
+              command="copy_terminal"
             />
           </ContextMenu.Item>
           <ContextMenu.Item
             class="menu-item"
-            disabled={!terminalActions.pasteTerminal}
-            onSelect={() => terminalActions.pasteTerminal?.()}
+            disabled={!terminalActions.paste_terminal}
+            onSelect={() => terminalActions.paste_terminal?.()}
           >
             <ClipboardPaste size={14} />{t('paste')}<ShortcutHint
-              command="pasteTerminal"
+              command="paste_terminal"
             />
           </ContextMenu.Item>
           <ContextMenu.Item
@@ -591,15 +627,15 @@
             onSelect={() => (searchRequested = true)}
           >
             <Search size={14} />{t('search')}<ShortcutHint
-              command="searchTerminal"
+              command="search_terminal"
             />
           </ContextMenu.Item>
           <ContextMenu.Item
             class="menu-item"
-            onSelect={() => terminalActions.clearTerminal?.()}
+            onSelect={() => terminalActions.clear_terminal?.()}
           >
             <BrushCleaning size={14} />{t('clearTerminal')}<ShortcutHint
-              command="clearTerminal"
+              command="clear_terminal"
             />
           </ContextMenu.Item>
           <ContextMenu.Sub>

@@ -40,8 +40,9 @@ func TestHistoryClearAndNodeDeletionRemoveOwnedData(t *testing.T) {
 	if _, err := s.command("other-output"); err != nil {
 		t.Fatal("other node history cleared", err)
 	}
-	if valid, err := s.enrollmentValid(target.ID, hash("join")); err != nil || !valid {
-		t.Fatal("clearing history changed credentials", valid, err)
+	var digest string
+	if err := s.db.QueryRow("SELECT token_hash FROM enrollments WHERE node_id=?", target.ID).Scan(&digest); err != nil || digest != hash("join") {
+		t.Fatal("clearing history changed credentials", err)
 	}
 	if err := s.insertCommand(protocol.Command{ID: "target-new", NodeID: target.ID, Status: "running"}); err != nil {
 		t.Fatal(err)

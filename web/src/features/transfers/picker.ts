@@ -1,6 +1,10 @@
 import type { PickedFile } from './store.svelte';
+import { t } from '@/shared/settings.svelte';
 
-export async function droppedFiles(items: DataTransferItem[]) {
+export async function droppedFiles(
+  items: DataTransferItem[],
+  fileList: File[] = [],
+) {
   const files: PickedFile[] = [],
     directories: string[] = [];
   async function visit(entry: FileSystemEntry, path: string): Promise<void> {
@@ -23,14 +27,29 @@ export async function droppedFiles(items: DataTransferItem[]) {
     }
     if (!count) directories.push(path);
   }
-  // Capture entries while the drop event still exposes its data store.
-  const entries = items.map((item) => ({
-    entry: item.webkitGetAsEntry(),
-    file: item.getAsFile(),
-  }));
+  // Both drop and paste release their data store when the event returns.
+  const entries = items
+    .filter((item) => item.kind === 'file')
+    .map((item) => ({
+      entry: item.webkitGetAsEntry?.(),
+      file: item.getAsFile(),
+    }));
+  if (!entries.length) {
+    for (const file of fileList) entries.push({ entry: null, file });
+  }
   for (const { entry, file } of entries) {
     if (entry) await visit(entry, entry.name);
-    else if (file) files.push({ file, relative: file.name });
+    else if (file) {
+      // Some browsers expose a directory as an unreadable File.
+      try {
+        await file.slice(0, 1).arrayBuffer();
+      } catch (error) {
+        if (error instanceof DOMException && error.name === 'NotReadableError')
+          throw new Error(t('localPasteUnavailable'));
+        throw error;
+      }
+      files.push({ file, relative: file.webkitRelativePath || file.name });
+    } else throw new Error(t('localPasteUnavailable'));
   }
   return { files, directories };
 }

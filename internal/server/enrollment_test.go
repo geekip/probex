@@ -1,24 +1,25 @@
 package server
 
 import (
-	"database/sql"
 	"errors"
 	"path/filepath"
 	"probex/internal/protocol"
-	"sync"
 	"testing"
 	"time"
 )
 
-func TestEnrollmentAtomicBindingExpiryAndPersistence(t *testing.T) {
+func TestNodeTokenActivationExpiryAndPersistence(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "nodes.db")
 	s, err := OpenStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := nodeRow{Node: protocol.Node{Name: "reserved", Admission: "invited", JoinMode: "key"}}
-	secret := hash(protocol.RandomID())
-	if err := s.saveEnrollment(&n, secret, time.Now().Add(time.Hour), true); err != nil {
+	pending := nodeRow{Node: protocol.Node{Name: "reserved"}}
+	first, token := protocol.RandomID(), protocol.RandomID()
+	if err := s.saveEnrollment(&pending, hash(first), time.Now().Add(time.Hour), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.saveEnrollment(&pending, hash(token), time.Now().Add(time.Hour), false); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Close(); err != nil {
@@ -29,65 +30,50 @@ func TestEnrollmentAtomicBindingExpiryAndPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if valid, err := s.enrollmentValid(n.ID, secret); err != nil || !valid {
-		t.Fatal("pending enrollment not persisted", err)
+	hello := protocol.NativeHello{Purpose: "agent", Token: first, Info: &protocol.Info{}}
+	if _, err := s.authenticateToken(hello); err == nil {
+		t.Fatal("superseded token activated the node")
 	}
-	previous := secret
-	secret = hash(protocol.RandomID())
-	if err := s.saveEnrollment(&n, secret, time.Now().Add(time.Hour), false); err != nil {
+	hello.Token, hello.NodeID = token, "999"
+	if _, err := s.authenticateToken(hello); err == nil {
+		t.Fatal("token accepted for wrong node")
+	}
+	hello.NodeID = ""
+	if id, err := s.authenticateToken(hello); err != nil || id != pending.ID {
+		t.Fatal("first control admission failed", id, err)
+	}
+	bound, err := s.node(pending.ID)
+	if err != nil || bound.Admission != "approved" || bound.KeyHash != hash(token) || bound.JoinedAt == nil || bound.KeyExpiresAt != nil {
+		t.Fatal("first admission failed to persist token hash or clear its first-use deadline", err)
+	}
+	if err := s.saveEnrollment(&pending, hash(first), time.Now().Add(time.Hour), false); !errors.Is(err, errAdmission) {
+		t.Fatal("active node accepted a pending-token reissue", err)
+	}
+	if id, err := s.authenticateToken(hello); err != nil || id != pending.ID {
+		t.Fatal("original long-term token failed on reconnect", id, err)
+	}
+	reconnected, err := s.node(pending.ID)
+	if err != nil || reconnected.JoinedAt == nil || !bound.JoinedAt.Equal(*reconnected.JoinedAt) {
+		t.Fatal("reconnect changed initial join time", err)
+	}
+	expired := nodeRow{Node: protocol.Node{Name: "expired"}}
+	hello.Token = protocol.RandomID()
+	if err := s.saveEnrollment(&expired, hash(hello.Token), time.Now().Add(-time.Hour), true); err != nil {
 		t.Fatal(err)
 	}
-	if valid, err := s.enrollmentValid(n.ID, previous); err != nil || valid {
-		t.Fatal("reissued key did not invalidate the previous key", err)
+	if _, err := s.authenticateToken(hello); err == nil {
+		t.Fatal("expired unused token accepted")
 	}
-	if err := s.activateNode(n.ID, hash("key"), hash("wrong-token")); !errors.Is(err, errEnrollment) {
-		t.Fatal("invalid token bound a node", err)
+	n, err := s.node(expired.ID)
+	if err != nil || n.Admission != "expired" || n.JoinedAt != nil {
+		t.Fatal("expired token changed node admission", err)
 	}
-	var wg sync.WaitGroup
-	results := make(chan error, 2)
-	for _, key := range []string{"first", "second"} {
-		wg.Add(1)
-		go func(key string) { defer wg.Done(); results <- s.activateNode(n.ID, hash(key), secret) }(key)
-	}
-	wg.Wait()
-	close(results)
-	success := 0
-	for err := range results {
-		if err == nil {
-			success++
-		} else if !errors.Is(err, errEnrollment) {
-			t.Fatal(err)
-		}
-	}
-	if success != 1 {
-		t.Fatalf("got %d successful bindings", success)
-	}
-	bound, err := s.node(n.ID)
-	if err != nil || bound.Admission != "approved" || bound.KeyHash == "" {
-		t.Fatal("binding not persisted", err)
-	}
-	if valid, err := s.enrollmentValid(n.ID, secret); err != nil || valid {
-		t.Fatal("key was not consumed", err)
-	}
-	if err := s.saveEnrollment(&n, secret, time.Now().Add(time.Hour), false); !errors.Is(err, errAdmission) {
-		t.Fatal("bound node accepted a replacement key", err)
-	}
-	n = nodeRow{Node: protocol.Node{Name: "expired", Admission: "invited", JoinMode: "key"}}
-	if err := s.saveEnrollment(&n, secret, time.Now().Add(-time.Hour), true); err != nil {
+	if err := s.deleteNode(pending.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.activateNode(n.ID, hash("key"), secret); !errors.Is(err, errEnrollment) {
-		t.Fatal("expired key accepted", err)
-	}
-	n = nodeRow{Node: protocol.Node{Name: "revoked", Admission: "invited", JoinMode: "key"}}
-	if err := s.saveEnrollment(&n, secret, time.Now().Add(time.Hour), true); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.deleteNode(n.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.activateNode(n.ID, hash("key"), secret); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatal("revoked pending node accepted a key", err)
+	hello.Token = token
+	if _, err := s.authenticateToken(hello); err == nil {
+		t.Fatal("deleted node token accepted")
 	}
 }
 
@@ -126,5 +112,69 @@ func TestRenamePersistsNameAndUniqueIndex(t *testing.T) {
 	other, err = s.node(other.ID)
 	if err != nil || other.Name != "original" {
 		t.Fatal("failed rename changed JSON", other, err)
+	}
+}
+
+func TestTokenRegistrationRecoveryAndConsumption(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registration.db")
+	s, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hello := protocol.NativeHello{Purpose: "register", Info: &protocol.Info{}, RegistrationID: protocol.RandomID()}
+	n, issued, err := s.registerToken(hello, true, true)
+	if err != nil || n.Admission != "approved" || issued == hello.RegistrationID || !validKey(issued) {
+		t.Fatal("self-registration did not issue a node token", err)
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	// The welcome was lost; only the original enrolling client can recover it.
+	other := hello
+	other.RegistrationID = protocol.RandomID()
+	if _, _, err := s.registerToken(other, false, false); !errors.Is(err, errRegistrationClosed) {
+		t.Fatal("another registration proof recovered the credential", err)
+	}
+	again, same, err := s.registerToken(hello, false, false)
+	if err != nil || again.ID != n.ID || same != issued {
+		t.Fatal("lost response cannot be resumed after server restart", err)
+	}
+	if _, err := s.authenticateToken(protocol.NativeHello{Info: &protocol.Info{}, Token: hello.RegistrationID}); !errors.Is(err, errIdentity) {
+		t.Fatal("registration proof accepted on control channel", err)
+	}
+	if id, err := s.authenticateToken(protocol.NativeHello{Info: &protocol.Info{}, Token: issued}); err != nil || id != n.ID {
+		t.Fatal("permanent credential rejected", err)
+	}
+	if _, _, err := s.registerToken(hello, false, false); !errors.Is(err, errRegistrationClosed) {
+		t.Fatal("consumed proof was accepted after token acknowledgement", err)
+	}
+}
+
+func TestTokenRegistrationMigratesOfflineReview(t *testing.T) {
+	s, err := OpenStore(filepath.Join(t.TempDir(), "pending.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, approved := range []bool{false, true} {
+		name := map[bool]string{false: "pending", true: "approved"}[approved]
+		old := protocol.RandomID()
+		n, err := s.registerNode(name, hash(old), protocol.Info{}, true, approved)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hello := protocol.NativeHello{Name: name, RegistrationID: old, Info: &protocol.Info{}}
+		next, token, err := s.registerToken(hello, false, false)
+		if err != nil || next.ID != n.ID || next.Admission != n.Admission {
+			t.Fatal("legacy request not recovered", err)
+		}
+		if (token == old) != approved {
+			t.Fatal("pending proof and approved credential misclassified")
+		}
 	}
 }

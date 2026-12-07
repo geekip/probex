@@ -156,13 +156,10 @@ func TestLegacyProtocolCannotEnroll(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	var created struct {
-		Key string `json:"key"`
+		Node  protocol.Node `json:"node"`
+		Token string        `json:"token"`
 	}
 	f.rpc("nodes.add", "", "", map[string]string{"name": "old-client"}, 200, &created)
-	join, err := protocol.DecodeEnrollment(created.Key)
-	if err != nil {
-		t.Fatal(err)
-	}
 	conn, err := net.DialTimeout("tcp", f.http.Listener.Addr().String(), time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -171,7 +168,7 @@ func TestLegacyProtocolCannotEnroll(t *testing.T) {
 	if _, err := io.WriteString(conn, protocol.NativePreface); err != nil {
 		t.Fatal(err)
 	}
-	if err := protocol.WriteFrameJSON(conn, protocol.NativeHello{Version: 1, Purpose: "agent", NodeID: join.NodeID, Key: protocol.RandomID(), EnrollmentToken: join.Token, Name: "old-client", Info: &protocol.Info{}}); err != nil {
+	if err := protocol.WriteFrameJSON(conn, protocol.NativeHello{Version: 1, Purpose: "agent", NodeID: created.Node.ID, Token: created.Token, Name: "old-client", Info: &protocol.Info{}}); err != nil {
 		t.Fatal(err)
 	}
 	var message protocol.Message

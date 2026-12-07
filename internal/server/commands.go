@@ -22,9 +22,13 @@ func (s *Server) startCommand(nodeID string, body commandInput) (protocol.Comman
 	c := protocol.Command{ID: protocol.RandomID(), NodeID: nodeID, Command: body.Command, TimeoutSeconds: body.TimeoutSeconds, Status: "queued", Stdout: []byte{}, Stderr: []byte{}, CreatedAt: time.Now().UTC()}
 	s.mu.Lock()
 	p := s.peers[nodeID]
-	if p == nil || p.command != "" {
+	if p == nil || p.command != "" || p.updating || s.restarting {
 		s.mu.Unlock()
 		return protocol.Command{}, operationError(409, "node_busy", "node offline or command busy")
+	}
+	if !p.capabilities.Allows("exec") {
+		s.mu.Unlock()
+		return protocol.Command{}, operationError(403, "command_disabled", "command execution is disabled on this agent")
 	}
 	if err := s.store.insertCommand(c); err != nil {
 		s.mu.Unlock()
@@ -112,6 +116,7 @@ func (s *Server) commandMessage(p *peer, m protocol.Message) error {
 	if err == nil && m.Type == "result" {
 		if p.command == m.ID {
 			p.command = ""
+			s.deliverAgentRelease(nodeID, p)
 		}
 	}
 	return err

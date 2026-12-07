@@ -1,6 +1,7 @@
 <script lang="ts">
   import type TerminalPane from '@/features/terminal/Terminal.svelte';
   import { onMount } from 'svelte';
+  import { SvelteMap } from 'svelte/reactivity';
   import TerminalLayout from '@/features/terminal/TerminalLayout.svelte';
   import {
     replace,
@@ -91,7 +92,10 @@
       cancelAnimationFrame(frame);
     };
   });
-  const instances = new Map<string, TerminalPane>();
+  const instances = new SvelteMap<string, TerminalPane>();
+  export function hasDisconnectedPane() {
+    return panes.some((p) => instances.get(p.id)?.isDisconnected());
+  }
   export function hasSession() {
     return panes.some((p) => instances.get(p.id)?.hasSession());
   }

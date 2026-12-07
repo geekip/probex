@@ -104,10 +104,16 @@ export function fileSocket(
           kind: req.op === 'text.create' ? 'upsert' : 'content',
           path: result.reply.text!.path!,
         });
-    } else if (req.op.startsWith('upload.') || req.op === 'download.read') {
+    } else if (
+      req.op.startsWith('upload.') ||
+      req.op === 'download.read' ||
+      req.op === 'node.copy'
+    ) {
       const result = files.transferCall(node, req, owner, data);
       output = result.data || Buffer.alloc(0);
       reply = result.reply;
+      if (req.op === 'node.copy' && result.reply.path)
+        changes.push({ kind: 'upsert', path: result.reply.path });
       const uploaded = (reply as { upload?: { path: string; state: string } })
         .upload;
       if (req.op === 'upload.commit' && uploaded?.state === 'completed')

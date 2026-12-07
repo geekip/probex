@@ -6,9 +6,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"probex/internal/protocol"
+	"slices"
 	"sync"
 )
 
@@ -17,10 +19,27 @@ type upload struct {
 	mu    sync.Mutex
 	Upload
 	file          *os.File
+	prepared      os.FileInfo
 	temporary     string
 	overwrite     bool
 	ifMatch       string
 	preserveLinks bool
+}
+
+// HasPendingUploads includes the gaps between requests in a chunked upload.
+func (s *Service) HasPendingUploads() bool {
+	s.mu.Lock()
+	uploads := slices.Collect(maps.Values(s.uploads))
+	s.mu.Unlock()
+	for _, u := range uploads {
+		u.mu.Lock()
+		pending := u.State == "uploading" || u.State == "prepared"
+		u.mu.Unlock()
+		if pending {
+			return true
+		}
+	}
+	return false
 }
 
 func (u *upload) cancel() error {
@@ -92,7 +111,7 @@ func (s *Service) createUpload(owner string, body UploadRequest) (Upload, error)
 	s.mu.Unlock()
 	return snapshot, nil
 }
-func (s *Service) uploadOp(ctx context.Context, req Request, input io.Reader) (Upload, error) {
+func (s *Service) uploadOp(ctx context.Context, req Request, input io.Reader) (result Upload, opErr error) {
 	id := req.ID
 	s.mu.Lock()
 	u := s.uploads[id]
@@ -117,7 +136,7 @@ func (s *Service) uploadOp(ctx context.Context, req Request, input io.Reader) (U
 		s.mu.Unlock()
 		return u.Upload, nil
 	}
-	if u.State != "uploading" {
+	if u.State != "uploading" && !(u.State == "prepared" && req.Op == "upload.commit") {
 		return Upload{}, failure("invalid_state", "upload is "+u.State)
 	}
 	if req.Op == "upload.write" {
@@ -134,9 +153,27 @@ func (s *Service) uploadOp(ctx context.Context, req Request, input io.Reader) (U
 		}
 		return u.Upload, nil
 	}
-	if req.Op == "upload.commit" {
+	if req.Op == "upload.commit" || req.Op == "upload.prepare" {
+		if req.Op == "upload.prepare" && (!u.overwrite || u.preserveLinks || u.ifMatch != "") {
+			return Upload{}, failure("invalid_request", "only regular overwrites can be prepared")
+		}
 		if u.Offset != u.Size {
 			return Upload{}, failure("size_mismatch", "upload is incomplete")
+		}
+		if req.Op == "upload.prepare" {
+			if err := ctx.Err(); err != nil {
+				return Upload{}, err
+			}
+			info, err := u.file.Stat()
+			if err != nil {
+				return Upload{}, err
+			}
+			if err := u.closeFile(); err != nil {
+				return Upload{}, err
+			}
+			u.prepared = info
+			u.State = "prepared"
+			return u.Upload, nil
 		}
 		s.mutations.Lock()
 		defer s.mutations.Unlock()
@@ -163,6 +200,19 @@ func (s *Service) uploadOp(ctx context.Context, req Request, input io.Reader) (U
 				return Upload{}, err
 			}
 		}
+		if err := ctx.Err(); err != nil {
+			return Upload{}, err
+		}
+		if u.prepared != nil {
+			if err := u.openPrepared(); err != nil {
+				return Upload{}, err
+			}
+			defer func() {
+				if u.file != nil {
+					opErr = errors.Join(opErr, u.closeFile())
+				}
+			}()
+		}
 		if info != nil && count <= 1 {
 			if err := preserveOwner(u.file, info); err != nil {
 				return Upload{}, err
@@ -174,17 +224,15 @@ func (s *Service) uploadOp(ctx context.Context, req Request, input io.Reader) (U
 				return Upload{}, err
 			}
 		}
-		if err := ctx.Err(); err != nil {
-			return Upload{}, err
-		}
 		if err := u.file.Sync(); err != nil {
 			return Upload{}, err
 		}
-		closeErr := u.file.Close()
-		u.file = nil
-		if closeErr != nil {
+		if err := u.closeFile(); err != nil {
+			return Upload{}, err
+		}
+		if err := ctx.Err(); err != nil {
 			u.State = "failed"
-			return Upload{}, closeErr
+			return Upload{}, err
 		}
 		if count > 1 {
 			err = commitLinkedFile(u.temporary, u.Path)
@@ -202,6 +250,40 @@ func (s *Service) uploadOp(ctx context.Context, req Request, input io.Reader) (U
 	}
 	return Upload{}, failure("invalid_request", "unknown upload operation")
 }
+
+// Staged overwrites release their handles until all sources in a merge have been read.
+func (u *upload) closeFile() error {
+	err := u.file.Close()
+	u.file = nil
+	if err != nil {
+		u.State = "failed"
+	}
+	return err
+}
+
+func (u *upload) openPrepared() error {
+	info, err := os.Lstat(u.temporary)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(info, u.prepared) {
+		return failure("version_conflict", "staged upload was replaced")
+	}
+	f, err := os.OpenFile(u.temporary, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	info, err = f.Stat()
+	if err == nil && !os.SameFile(info, u.prepared) {
+		err = failure("version_conflict", "staged upload was replaced")
+	}
+	if err != nil {
+		return errors.Join(err, f.Close())
+	}
+	u.file = f
+	return nil
+}
+
 func FileHash(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {

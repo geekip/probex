@@ -10,10 +10,13 @@ import (
 	"path/filepath"
 	"probex/internal/agent"
 	"probex/internal/protocol"
+	"probex/internal/tunnel"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 func tunnelFixture(t *testing.T) (*Server, string, string, string) {
@@ -48,11 +51,19 @@ func tunnelFixture(t *testing.T) (*Server, string, string, string) {
 	})
 	return s, "http://" + listener.Addr().String(), n.ID, key
 }
+func dialTestAgent(ctx context.Context, base string, h protocol.NativeHello) (net.Conn, error) {
+	dial, err := protocol.NewAgentDialer("ws"+strings.TrimPrefix(base, "http"), nil, false)
+	if err != nil {
+		return nil, err
+	}
+	return dial(ctx, h)
+}
+
 func controlPeer(t *testing.T, base, id, key string) *protocol.NativeSession {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	raw, err := protocol.DialNative(ctx, strings.Replace(base, "http://", "tcp://", 1), nil, protocol.NativeHello{Purpose: "agent", NodeID: id, Key: key, Name: "stream-node", Info: &protocol.Info{}})
+	raw, err := dialTestAgent(ctx, base, protocol.NativeHello{Purpose: "agent", NodeID: id, Key: key, Name: "stream-node", Info: &protocol.Info{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +79,7 @@ func dataPeer(t *testing.T, base string, hello protocol.NativeHello, want string
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	c, err := protocol.DialNative(ctx, strings.Replace(base, "http://", "tcp://", 1), nil, hello)
+	c, err := dialTestAgent(ctx, base, hello)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,6 +104,45 @@ func requireClosedData(t *testing.T, c net.Conn) {
 	}
 	if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
 		t.Fatal("data socket remained open", err)
+	}
+}
+
+func TestIdleTerminalDataWebSocket(t *testing.T) {
+	t.Parallel()
+	s, base, id, key := tunnelFixture(t)
+	control := controlPeer(t, base, id, key)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	result := make(chan streamResult, 1)
+	go func() {
+		c, err := s.openStream(ctx, id, protocol.Message{Purpose: "terminal"})
+		result <- streamResult{c, err}
+	}()
+	var open protocol.Message
+	if err := control.ReadJSON(ctx, &open); err != nil {
+		t.Fatal(err)
+	}
+	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(base, "http")+protocol.AgentWebSocketPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.CloseNow()
+	conn := websocket.NetConn(ctx, ws, websocket.MessageBinary)
+	if err := protocol.WriteNativeHello(conn, protocol.NativeHello{Purpose: "data", NodeID: id, Token: key, StreamID: open.ID, StreamPurpose: "terminal", Ticket: open.Ticket}); err != nil {
+		t.Fatal(err)
+	}
+	var welcome protocol.Message
+	if err := protocol.ReadFrameJSON(conn, &welcome); err != nil || welcome.Type != "welcome" {
+		t.Fatal(welcome, err)
+	}
+	r := <-result
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	t.Cleanup(func() { r.stream.Close() })
+	kind, b, err := ws.Read(ctx)
+	if err != nil || kind != websocket.MessageBinary || len(b) != 0 {
+		t.Fatalf("idle data socket received type=%v payload=%q err=%v", kind, b, err)
 	}
 }
 
@@ -139,11 +189,11 @@ func TestTunnelTicketBindingReplayExpiryAndCancel(t *testing.T) {
 	requireClosedData(t, c)
 	r.stream.Close()
 }
-func TestTunnelPeerReplacementClosesStreams(t *testing.T) {
-	s, base, id, key := tunnelFixture(t)
-	control := controlPeer(t, base, id, key)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func TestOnlineTokenRejectsDuplicateAndPreservesStream(t *testing.T) {
+	s, base, id, token := tunnelFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	control := releaseControl(t, ctx, base, token, protocol.Info{Hostname: "first"})
 	result := make(chan streamResult, 1)
 	go func() {
 		c, e := s.openStream(ctx, id, protocol.Message{Purpose: "tcp", Target: "unused"})
@@ -153,23 +203,56 @@ func TestTunnelPeerReplacementClosesStreams(t *testing.T) {
 	if err := control.ReadJSON(ctx, &m); err != nil {
 		t.Fatal(err)
 	}
-	c := dataPeer(t, base, protocol.NativeHello{Purpose: "data", Key: key, NodeID: id, StreamID: m.ID, StreamPurpose: m.Purpose, Ticket: m.Ticket}, "welcome")
+	c := dataPeer(t, base, protocol.NativeHello{Purpose: "data", Token: token, NodeID: id, StreamID: m.ID, StreamPurpose: m.Purpose, Ticket: m.Ticket}, "welcome")
 	r := <-result
 	if r.err != nil {
 		t.Fatal(r.err)
 	}
-	controlPeer(t, base, id, key)
+	otherInfo := protocol.Info{Hostname: "second"}
+	other, err := dialTestAgent(ctx, base, protocol.NativeHello{Purpose: "agent", Token: token, Info: &otherInfo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	denied := readReleaseMessage(t, ctx, protocol.NewNativeSession(other), "error")
+	if denied.Code != "denied" || !strings.Contains(denied.Error, "already online") {
+		t.Fatal("missing online-token rejection", denied)
+	}
+	if err := control.WriteJSON(ctx, protocol.Message{Type: "ping"}); err != nil {
+		t.Fatal(err)
+	}
+	readReleaseMessage(t, ctx, control, "pong")
+	node, err := s.nodeWithStatus(id)
+	if err != nil || !node.Online || node.Info.Hostname != "first" {
+		t.Fatal("rejected connection changed the online node", node, err)
+	}
+	clientStream := tunnel.New(ctx, c)
+	defer clientStream.Close()
+	if _, err := r.stream.Write([]byte("ok")); err != nil {
+		t.Fatal(err)
+	}
+	var got [2]byte
+	if _, err := io.ReadFull(clientStream, got[:]); err != nil || string(got[:]) != "ok" {
+		t.Fatal("original data stream interrupted", got, err)
+	}
+	control.Close()
 	select {
 	case <-r.stream.Done():
 	case <-ctx.Done():
-		t.Fatal("old stream retained")
+		t.Fatal("stream still open after control disconnect")
 	}
 	requireClosedData(t, c)
+	awaitReleaseState(t, ctx, s, func() bool { return s.peers[id] == nil })
+	releaseControl(t, ctx, base, token, otherInfo)
+	node, err = s.nodeWithStatus(id)
+	if err != nil || !node.Online || node.Info.Hostname != "second" {
+		t.Fatal("token could not be reused after disconnect", node, err)
+	}
 }
 func TestTunnelAgentHalfCloseConcurrentAndSlowStream(t *testing.T) {
 	s, base, id, key := tunnelFixture(t)
 	state := filepath.Join(t.TempDir(), "identity")
-	data, _ := json.Marshal(map[string]any{"id": id, "key": key, "name": "stream-node", "join_mode": "request", "enrolled": true})
+	data, _ := json.Marshal(map[string]string{"server": "ws" + strings.TrimPrefix(base, "http"), "token": key})
 	if err := os.WriteFile(state, data, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +260,7 @@ func TestTunnelAgentHalfCloseConcurrentAndSlowStream(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- agent.Run(ctx, agent.Config{Server: strings.Replace(base, "http://", "tcp://", 1), Name: "stream-node", State: state})
+		done <- agent.Run(ctx, agent.Config{ConfigPath: state})
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -357,11 +440,12 @@ func TestTunnelSetupErrorAndCancellation(t *testing.T) {
 }
 func TestTunnelRejectsOldWireVersion(t *testing.T) {
 	_, base, id, key := tunnelFixture(t)
-	c, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", strings.TrimPrefix(base, "http://"))
+	ws, _, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(base, "http")+protocol.AgentWebSocketPath, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer ws.CloseNow()
+	c := websocket.NetConn(t.Context(), ws, websocket.MessageBinary)
 	if _, err := io.WriteString(c, protocol.NativePreface); err != nil {
 		t.Fatal(err)
 	}

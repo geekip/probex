@@ -2,8 +2,10 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net"
+	"os"
 	"probex/internal/tunnel"
 	"sync"
 	"time"
@@ -20,9 +22,7 @@ func proxyUDP(ctx context.Context, stream *tunnel.Stream, target string, idle ti
 	var wg sync.WaitGroup
 	stop := context.AfterFunc(ctx, func() { stream.Close() })
 	defer stop()
-	done := make(chan struct{})
 	defer func() {
-		close(done)
 		stream.Close()
 		mu.Lock()
 		for id, f := range flows {
@@ -31,34 +31,6 @@ func proxyUDP(ctx context.Context, stream *tunnel.Stream, target string, idle ti
 		}
 		mu.Unlock()
 		wg.Wait()
-	}()
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		tick := time.NewTicker(min(idle/2, time.Second))
-		defer tick.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			case <-tick.C:
-				var expired []uint64
-				mu.Lock()
-				for id, f := range flows {
-					if time.Since(f.last) >= idle {
-						delete(flows, id)
-						f.conn.Close()
-						expired = append(expired, id)
-					}
-				}
-				mu.Unlock()
-				for _, id := range expired {
-					if err := stream.WriteDatagram(tunnel.Datagram{Flow: id, Close: true}); err != nil {
-						return
-					}
-				}
-			}
-		}
 	}()
 	closeFlow := func(id uint64, f *udpTarget, err error) {
 		mu.Lock()
@@ -88,6 +60,9 @@ func proxyUDP(ctx context.Context, stream *tunnel.Stream, target string, idle ti
 			mu.Unlock()
 			continue
 		}
+		if f != nil {
+			f.last = time.Now()
+		}
 		mu.Unlock()
 		if f == nil {
 			dial, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -107,9 +82,30 @@ func proxyUDP(ctx context.Context, stream *tunnel.Stream, target string, idle ti
 			wg.Add(1)
 			go func(id uint64, f *udpTarget) {
 				defer wg.Done()
+				if err := f.conn.SetReadDeadline(time.Now().Add(idle)); err != nil {
+					closeFlow(id, f, err)
+					return
+				}
 				b := make([]byte, tunnel.MaxDatagram)
 				for {
 					n, err := f.conn.Read(b)
+					if errors.Is(err, os.ErrDeadlineExceeded) {
+						mu.Lock()
+						deadline := f.last.Add(idle)
+						expired := flows[id] == f && !time.Now().Before(deadline)
+						if expired {
+							delete(flows, id)
+							f.conn.Close()
+						}
+						mu.Unlock()
+						if expired {
+							stream.WriteDatagram(tunnel.Datagram{Flow: id, Close: true})
+							return
+						}
+						if err = f.conn.SetReadDeadline(deadline); err == nil {
+							continue
+						}
+					}
 					if err != nil {
 						closeFlow(id, f, err)
 						return
@@ -129,15 +125,9 @@ func proxyUDP(ctx context.Context, stream *tunnel.Stream, target string, idle ti
 				}
 			}(d.Flow, f)
 		}
-		mu.Lock()
-		f.last = time.Now()
-		active := flows[d.Flow] == f
-		mu.Unlock()
-		if active {
-			f.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			if _, err := f.conn.Write(d.Data); err != nil {
-				closeFlow(d.Flow, f, err)
-			}
+		f.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		if _, err := f.conn.Write(d.Data); err != nil {
+			closeFlow(d.Flow, f, err)
 		}
 	}
 }

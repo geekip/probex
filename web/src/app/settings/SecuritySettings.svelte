@@ -12,7 +12,6 @@
   type SecurityStatus = {
     twoFactor: boolean;
     protected: boolean;
-    passwordManaged: boolean;
   };
   let status = $state<SecurityStatus>();
   let action = $state<SecurityAction>();
@@ -60,7 +59,7 @@
   <button
     type="button"
     class="quiet-button"
-    disabled={!status?.protected || !status.passwordManaged}
+    disabled={!status?.protected}
     onclick={() => (action = { kind: 'password' })}
   >
     {t('securityChangePassword')}
@@ -83,12 +82,6 @@
 {#if status && !status.protected}
   <Feedback
     message={t('securityTransportRequired')}
-    tone="info"
-    placement="field"
-  />
-{:else if status && !status.passwordManaged}
-  <Feedback
-    message={t('securityExternalPassword')}
     tone="info"
     placement="field"
   />

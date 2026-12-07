@@ -18,7 +18,7 @@ type forwardPair struct {
 
 func parseForwardPairs(args []string, network string) ([]forwardPair, error) {
 	if len(args) == 0 || len(args)%2 != 0 {
-		return nil, fmt.Errorf("usage: probexd forward [options] LISTEN NODE:PORT [LISTEN NODE:HOST:PORT ...]")
+		return nil, fmt.Errorf("usage: probex-server forward [options] LISTEN NODE:PORT [LISTEN NODE:HOST:PORT ...]")
 	}
 	result := make([]forwardPair, 0, len(args)/2)
 	for i := 0; i < len(args); i += 2 {

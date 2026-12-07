@@ -18,30 +18,11 @@
   } = $props();
   let open = $state(true);
   let name = $state('');
-  let server = $state(
-    `${location.protocol === 'https:' ? 'tls:' : 'tcp:'}//${location.hostname}:${location.port || (location.protocol === 'https:' ? 443 : 80)}`,
-  );
   let enrollment = $state<Enrollment | null>(null);
   let busy = $state(false);
   let copied = $state(false);
   let error = $state('');
   const fields = formFields();
-  function clientCommand() {
-    const url = new URL(server);
-    if (
-      !['tcp:', 'tls:'].includes(url.protocol) ||
-      !url.port ||
-      +url.port < 1 ||
-      +url.port > 65535 ||
-      url.username ||
-      url.password ||
-      url.search ||
-      url.hash ||
-      url.pathname !== ''
-    )
-      throw new Error(t('invalidServer'));
-    return `probex connect --server ${url.protocol}//${url.host} --key ${enrollment!.key}`;
-  }
   async function create(event: SubmitEvent) {
     event.preventDefault();
     if (busy || !fields.validate(event.currentTarget as HTMLFormElement))
@@ -65,18 +46,11 @@
     }
   }
   async function copy() {
+    if (!enrollment) return;
     copied = false;
     error = '';
-    fields.clear('join-server');
-    let command: string;
     try {
-      command = clientCommand();
-    } catch {
-      fields.set('join-server', t('invalidServer'));
-      return;
-    }
-    try {
-      await copyText(command);
+      await copyText(enrollment.token);
       copied = true;
     } catch {
       error = t('copyFailed');
@@ -104,10 +78,10 @@
       <div class="dialog-heading">
         <div>
           <Dialog.Title class="dialog-title">
-            {enrollment ? t('joinKey') : t(node ? 'regenerate' : 'addNode')}
+            {enrollment ? t('joinToken') : t(node ? 'regenerate' : 'addNode')}
           </Dialog.Title><Dialog.Description class="dialog-description">
             {enrollment
-              ? t('joinOnce')
+              ? t('joinTokenHint')
               : t(node ? 'regenerateHint' : 'joinHint')}
           </Dialog.Description>
         </div>
@@ -157,31 +131,14 @@
               {t('pending')}
             </span>
           </div>
-          <div class="form-field">
-            <label for="join-server">{t('server')}</label><input
-              id="join-server"
-              bind:value={server}
-              oninput={() => {
-                copied = false;
-                fields.clear('join-server');
-              }}
-              spellcheck="false"
-              {...fields.attrs('join-server')}
-            />
-            <Feedback
-              id="join-server-feedback"
-              message={fields.message('join-server')}
-              placement="field"
-            />
-          </div>
-          <label for="join-key">{t('joinKey')}</label><textarea
-            id="join-key"
+          <label for="join-token">{t('joinToken')}</label><textarea
+            id="join-token"
             readonly
-            value={enrollment.key}
-            rows="4"
+            value={enrollment.token}
+            rows="2"
             spellcheck="false"></textarea>
           <div class="join-expiry">
-            {t('expires')}
+            {t('firstConnectionBy')}
             {date(enrollment.expires_at)}
           </div>
           <Feedback message={error} />
@@ -189,7 +146,7 @@
             <Dialog.Close class="quiet-button">{t('close')}</Dialog.Close>
             <button class="primary-button" onclick={copy}>
               {#if copied}<Check size={15} />{:else}<Copy size={15} />{/if}{t(
-                copied ? 'copied' : 'copyCommand',
+                copied ? 'copied' : 'copyToken',
               )}
             </button>
           </div>{/if}

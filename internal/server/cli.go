@@ -3,8 +3,6 @@ package server
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,24 +12,105 @@ import (
 	"os/signal"
 	"path/filepath"
 	"probex/internal/protocol"
+	"probex/internal/release"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 )
 
+type cliCommand struct {
+	action, subcommand, arguments, description string
+}
+
+var serverCommands = []cliCommand{
+	{"update", "", "", "Check for a signed update and install it in the local server executable."},
+	{"list", "", "", "List nodes, status, IDs and Agent versions."},
+	{"add", "", "--name NAME", "Create a node and print its long-term token."},
+	{"approve", "", "--client NODE", "Approve a pending registration."},
+	{"reject", "", "--client NODE", "Reject a pending registration."},
+	{"remove", "", "--client NODE", "Remove a node."},
+	{"exec", "", "--client NODE --command COMMAND [--timeout SECONDS]", "Run a shell command on a node."},
+	{"cp", "", "[-r] [-f] SOURCE... DESTINATION", "Copy files between this machine and a node, or between two nodes."},
+	{"forward", "", "[--protocol PROTOCOL] LISTEN TARGET [LISTEN TARGET ...]", "Create TCP or UDP forwarding rules."},
+	{"forward", "list", "[--client NODE]", "List forwarding rules, optionally filtered by node."},
+	{"forward", "remove", "ID [ID ...]", "Remove forwarding rules by ID."},
+}
+
+func (c cliCommand) name() string {
+	return strings.TrimSpace(c.action + " " + c.subcommand)
+}
+
+func serverUsage(f *flag.FlagSet) {
+	out := f.Output()
+	fmt.Fprintln(out, "Usage: probex-server [--config FILE]")
+	fmt.Fprintln(out, "       probex-server COMMAND [options] [arguments]")
+	fmt.Fprintln(out, "\nStart the server using config.json beside the executable or select a file with --config.")
+	fmt.Fprintln(out, "\nOptions:")
+	fmt.Fprintln(out, "  --config FILE     Path to the server JSON configuration.")
+	fmt.Fprintln(out, "  -h, --help        Show this help.")
+	fmt.Fprintln(out, "  -v, --version     Print the server version.")
+	fmt.Fprintln(out, "\nCommands:")
+	for _, c := range serverCommands {
+		fmt.Fprintf(out, "  %-16s %s\n", c.name(), c.description)
+	}
+	fmt.Fprintln(out, "\nUse 'probex-server COMMAND -h' for command options and arguments.")
+}
+
+func (c cliCommand) printUsage(f *flag.FlagSet) {
+	out := f.Output()
+	fmt.Fprintln(out, "Usage: probex-server", strings.TrimSpace(c.name()+" [options] "+c.arguments))
+	fmt.Fprintln(out, c.description)
+	switch {
+	case c.action == "cp":
+		fmt.Fprintln(out, "Address node paths as NAME:PATH or ID:PATH. Unprefixed paths are local.")
+		fmt.Fprintln(out, "Prefix local names containing ':' with './'. Local Windows drive letters take precedence.")
+	case c.action == "forward" && c.subcommand == "":
+		fmt.Fprintln(out, "LISTEN is HOST:PORT on the server. TARGET is NODE:PORT or NODE:HOST:PORT.")
+		fmt.Fprintln(out, "\nSubcommands:")
+		for _, sub := range serverCommands {
+			if sub.action == c.action && sub.subcommand != "" {
+				fmt.Fprintf(out, "  probex-server %s [options] %s\n", sub.name(), sub.arguments)
+			}
+		}
+	}
+	fmt.Fprintln(out, "\nOptions:")
+	f.VisitAll(func(option *flag.Flag) {
+		value, description := flag.UnquoteUsage(option)
+		prefix := "--"
+		if len(option.Name) == 1 {
+			prefix = "-"
+		}
+		fmt.Fprintf(out, "  %-23s %s\n", strings.TrimSpace(prefix+option.Name+" "+value), description)
+	})
+	fmt.Fprintln(out, "  -h, --help              Show help for this command.")
+}
+
+// FlagSet writes help and errors to the same writer. Only explicit help goes
+// to stdout; the caller reports parse errors on stderr.
+func parseCLIFlags(f *flag.FlagSet, args []string) error {
+	var output strings.Builder
+	f.SetOutput(&output)
+	err := f.Parse(args)
+	if err == flag.ErrHelp {
+		fmt.Print(output.String())
+	}
+	return err
+}
+
 func Main(args []string) error {
+	var err error
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
-		return listen(args)
+		err = listen(args)
+	} else {
+		err = manage(args[0], args[1:])
 	}
-	if args[0] == "listen" {
-		return listen(args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		return nil
 	}
-	if args[0] == "create-tls" || args[0] == "create-ca" {
-		return certificateCommand(args[0], args[1:])
-	}
-	return manage(args[0], args[1:])
+	return err
 }
 
 func listen(args []string) error {
@@ -47,120 +126,158 @@ func listen(args []string) error {
 	if err != nil {
 		return err
 	}
-	if (config.TLSCert == "") != (config.TLSKey == "") {
-		return fmt.Errorf("both tls-cert and tls-key required")
+	trustedProxies, err := parseTrustedProxies(config.Server.TrustedProxies)
+	if err != nil {
+		return err
 	}
-	if !config.passwordOverride {
-		log.Printf("management password in configuration: %s", preferences.path)
+	releaseSource, releaseInterval, err := config.releaseSettings(filepath.Dir(preferences.path))
+	if err != nil {
+		return err
 	}
-
+	log.Printf("management password in configuration: %s", preferences.path)
+	var tlsConfig *tls.Config
+	if config.TLS.Enable {
+		pair, err := tls.LoadX509KeyPair(config.TLS.Cert, config.TLS.Key)
+		if err != nil {
+			return fmt.Errorf("load configured TLS certificate and key: %w", err)
+		}
+		tlsConfig = &tls.Config{Certificates: []tls.Certificate{pair}}
+	}
 	store, err := OpenStore(config.DB)
 	if err != nil {
 		return err
 	}
 	defer store.Close()
-	var publicCertificates []byte
-	if config.TLSCert != "" {
-		data, err := os.ReadFile(config.TLSCert)
-		if err != nil {
-			return err
-		}
-		for len(data) != 0 {
-			block, rest := pem.Decode(data)
-			if block == nil {
-				break
-			}
-			data = rest
-			if block.Type == "CERTIFICATE" {
-				if _, err := x509.ParseCertificate(block.Bytes); err != nil {
-					return err
-				}
-				publicCertificates = append(publicCertificates, pem.EncodeToMemory(block)...)
-			}
-		}
-		if len(publicCertificates) == 0 {
-			return fmt.Errorf("TLS file contains no certificates")
-		}
-	}
 	listener, err := net.Listen("tcp", config.Listen)
 	if err != nil {
 		return err
 	}
 	defer listener.Close()
 	app, err := New(store, Config{
-		Password: config.Password, AllowRegistration: config.AllowRegistration, AutoApprove: config.AutoApprove,
-		CA: string(publicCertificates), EnrollmentTTL: joinTTL, LocalNode: config.EnableAgent, DisableWeb: !config.EnableWeb,
-		settings: preferences, passwordOverride: config.passwordOverride,
+		TrustedProxies: trustedProxies,
+		Password:       config.Security.Password, AgentTCP: config.Agent.EnableTCP, AllowRegistration: config.Agent.AllowRegistration, AutoApprove: config.Agent.AutoApprove,
+		EnrollmentTTL: joinTTL, LocalNode: config.InternalAgent.Enable, DisableWeb: !config.Server.EnableWeb, settings: preferences, releaseSource: releaseSource,
 	})
 	if err != nil {
 		return err
 	}
 	defer app.Close()
-	_, port, err := net.SplitHostPort(listener.Addr().String())
-	if err != nil {
-		return err
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	serveCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var updates chan error
+	if releaseInterval > 0 {
+		updates = make(chan error, 1)
+		go func() {
+			err := app.checkReleases(serveCtx, releaseInterval)
+			updates <- err
+			if err != nil {
+				cancel()
+			}
+		}()
 	}
-	app.config.Port, err = strconv.Atoi(port)
-	if err != nil {
-		return err
-	}
-	var tlsConfig *tls.Config
-	if config.TLSCert != "" {
-		pair, err := tls.LoadX509KeyPair(config.TLSCert, config.TLSKey)
-		if err != nil {
-			return err
+	log.Printf("probex-server %s listening on %s", protocol.Version, listener.Addr())
+	err = app.Serve(serveCtx, listener, tlsConfig)
+	cancel()
+	if updates != nil {
+		if updateErr := <-updates; updateErr != nil {
+			return updateErr
 		}
-		tlsConfig = &tls.Config{Certificates: []tls.Certificate{pair}}
+	}
+	return err
+}
+func manualServerUpdate(f *flag.FlagSet, args []string) error {
+	directory, err := programDirectory()
+	if err != nil {
+		return err
+	}
+	path := f.String("config", filepath.Join(directory, "config.json"), "server configuration `FILE`")
+	if err := parseCLIFlags(f, args); err != nil {
+		return err
+	}
+	if f.NArg() != 0 || *path == "" {
+		return errors.New("usage: probex-server update [--config FILE]")
+	}
+	config, err := readConfig(*path)
+	if err != nil {
+		return fmt.Errorf("read server configuration %s: %w", *path, err)
+	}
+	source, err := config.releaseSource(filepath.Dir(*path))
+	if err != nil {
+		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	log.Printf("probexd %s listening on %s", protocol.Version, listener.Addr())
-	return app.Serve(ctx, listener, tlsConfig)
-}
-func manage(action string, args []string) error {
-	if action != "cp" && action != "forward" && action != "list" && action != "add" && action != "approve" && action != "reject" && action != "remove" && action != "exec" {
-		return fmt.Errorf("unknown command %q", action)
+	target := runtime.GOOS + "-" + runtime.GOARCH
+	latest, offer, data, err := manualRelease(ctx, source, "server", protocol.Version, target)
+	if err != nil {
+		return err
 	}
-	forwardMode := "create"
+	if data == nil {
+		fmt.Printf("probex-server %s is up to date (release %s)\n", protocol.Version, latest)
+		return nil
+	}
+	if err := release.Install(offer, "server", protocol.Version, target, data); err != nil {
+		return err
+	}
+	fmt.Printf("Updated probex-server %s -> %s. Restart any running server to use the new version.\n", protocol.Version, latest)
+	return nil
+}
+
+func manage(action string, args []string) error {
+	forwardMode := ""
 	if action == "forward" && len(args) > 0 && (args[0] == "list" || args[0] == "remove") {
 		forwardMode, args = args[0], args[1:]
 	}
-	f := flag.NewFlagSet(action, flag.ContinueOnError)
-	serverURL := f.String("server", "", "native management address (defaults to the address in the local config)")
-	password := f.String("password", "", "management password (or PROBEX_PASSWORD)")
-	configPath := f.String("config", "", "local server configuration file (default config.json beside the executable)")
+	i := slices.IndexFunc(serverCommands, func(c cliCommand) bool {
+		return c.action == action && c.subcommand == forwardMode
+	})
+	if i < 0 {
+		return fmt.Errorf("unknown command %q (see 'probex-server -h')", action)
+	}
+	spec := serverCommands[i]
+	f := flag.NewFlagSet(spec.name(), flag.ContinueOnError)
+	f.Usage = func() { spec.printUsage(f) }
+	if action == "update" {
+		return manualServerUpdate(f, args)
+	}
+	serverURL := f.String("server", "", "management `URL` (tcp:// or tls://, defaults to the local configuration)")
+	password := f.String("password", "", "management `PASSWORD` (or PROBEX_PASSWORD)")
+	configPath := f.String("config", "", "local server configuration `FILE` (default: config.json beside the executable)")
+	ca := f.String("ca", "", "TLS CA certificate `FILE`")
 	var name, newName, command string
 	var timeout int
-	if action != "cp" {
-		f.StringVar(&name, "client", "", "node name or ID")
-		f.StringVar(&newName, "name", "", "new node name")
-		f.StringVar(&command, "command", "", "shell command")
-		f.IntVar(&timeout, "timeout", 0, "remote command timeout in seconds")
-	}
-	ca := f.String("ca", "", "custom CA file")
 	recursive, force := false, false
-	if action == "cp" {
-		f.Usage = func() {
-			fmt.Fprintln(f.Output(), "Usage: probexd cp [-r] [-f] [--server tcp://HOST:PORT|tls://HOST:PORT] SOURCE... DESTINATION")
-			fmt.Fprintln(f.Output(), "Use NAME:PATH or ID:PATH for a node; unprefixed paths belong to the CLI host.")
-			fmt.Fprintln(f.Output(), "Prefix local names containing ':' with './'. Local Windows drive letters take precedence over node names.")
-			f.PrintDefaults()
+	network := "tcp"
+	switch action {
+	case "add":
+		f.StringVar(&newName, "name", "", "display `NAME` for the invited node")
+	case "approve", "reject", "remove", "exec":
+		f.StringVar(&name, "client", "", "target `NODE` name or numeric ID")
+		if action == "exec" {
+			f.StringVar(&command, "command", "", "shell `COMMAND` to run")
+			f.IntVar(&timeout, "timeout", 0, "timeout in `SECONDS` (default: configured server timeout)")
 		}
+	case "cp":
 		f.BoolVar(&recursive, "r", false, "copy directories recursively, preserving empty directories")
 		f.BoolVar(&force, "f", false, "overwrite existing files without prompting")
+	case "forward":
+		if forwardMode != "remove" {
+			f.StringVar(&name, "client", "", "filter 'forward list' by `NODE` name or numeric ID")
+		}
+		if forwardMode == "" {
+			f.StringVar(&network, "protocol", "tcp", "forwarding `PROTOCOL`: tcp (default), udp or tcp+udp")
+		}
 	}
-	network := "tcp"
-	if action == "forward" {
-		f.StringVar(&network, "protocol", "tcp", "forwarding protocol: tcp or udp")
-	}
-	if err := f.Parse(args); err != nil {
+	if err := parseCLIFlags(f, args); err != nil {
 		return err
 	}
 	var paths []copyPath
 	var pairs []forwardPair
 	if action == "forward" {
 		rest := f.Args()
-		if forwardMode == "create" && len(rest) > 0 && (rest[0] == "list" || rest[0] == "remove") {
+		if forwardMode == "" && len(rest) > 0 && (rest[0] == "list" || rest[0] == "remove") {
 			forwardMode = rest[0]
 			rest = rest[1:]
 		}
@@ -218,12 +335,12 @@ func manage(action string, args []string) error {
 			if err != nil {
 				return err
 			}
-			if !flagWasSet(f, "ca") {
-				*ca = configFilePath(filepath.Dir(path), config.TLSCert)
+			if config.TLS.Enable && !flagWasSet(f, "ca") {
+				*ca = configFilePath(filepath.Dir(path), config.TLS.Cert)
 			}
 		}
 		if useConfigPassword {
-			*password = config.Password
+			*password = config.Security.Password
 		}
 	}
 	if _, err := protocol.ParseNativeEndpoint(*serverURL); err != nil {
@@ -247,12 +364,12 @@ func manage(action string, args []string) error {
 	}
 	if action == "add" {
 		var result struct {
-			Key string `json:"key"`
+			Token string `json:"token"`
 		}
 		if err := client.call(ctx, "nodes.add", "", "", map[string]string{"name": newName}, &result); err != nil {
 			return err
 		}
-		fmt.Println(result.Key)
+		fmt.Println(result.Token)
 		return nil
 	}
 	var nodes []protocol.Node
@@ -260,13 +377,18 @@ func manage(action string, args []string) error {
 		return err
 	}
 	if action == "list" {
-		fmt.Println("NAME\tSTATUS\tJOINED_AT\tID")
+		fmt.Println("NAME\tSTATUS\tJOINED_AT\tID\tAGENT_VERSION")
 		for _, n := range nodes {
 			joined := "—"
 			if n.JoinedAt != nil {
 				joined = n.JoinedAt.Local().Format(time.RFC3339)
 			}
-			fmt.Printf("%s\t%s\t%s\t%s\n", n.Name, n.Status, joined, n.ID)
+			version := "—"
+			if n.Info.AgentVersion != "" {
+				quoted := strconv.Quote(n.Info.AgentVersion)
+				version = quoted[1 : len(quoted)-1]
+			}
+			fmt.Printf("%s\t%s\t%s\t%s\t%s\n", n.Name, n.Status, joined, n.ID, version)
 		}
 		return nil
 	}

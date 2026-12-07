@@ -5,7 +5,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -54,7 +56,10 @@ func TestTOTPReferenceCodesAndLimits(t *testing.T) {
 func TestSecurityCredentialLifecycle(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
-	settings, err := openSettings(path, "original-password")
+	if err := os.WriteFile(path, []byte(`{"security":{"password":"original-password"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	settings, err := openSettings(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +137,7 @@ func TestSecurityCredentialLifecycle(t *testing.T) {
 		t.Fatal("completed login challenge was reused")
 	}
 	persisted, err := readConfig(path)
-	if err != nil || persisted.TwoFactor.LastStep != step {
+	if err != nil || persisted.Security.totpConfig.LastStep != step {
 		t.Fatal("login time step was not persisted", err)
 	}
 
@@ -168,12 +173,13 @@ func TestSecurityCredentialLifecycle(t *testing.T) {
 		t.Fatal("password-only sign-in after disabling 2FA failed", err)
 	}
 	persisted, err = readConfig(path)
-	if err != nil || persisted.Password != "rotated-password" || persisted.TwoFactor != (totpConfig{}) {
+	if err != nil || persisted.Security.Password != "rotated-password" || persisted.Security.totpConfig != (totpConfig{}) {
 		t.Fatal("credential updates were not persisted", err)
 	}
 }
 
 func TestProtectedAuthRequest(t *testing.T) {
+	s := Server{config: Config{TrustedProxies: []netip.Prefix{netip.MustParsePrefix("192.0.2.42/32")}}}
 	for i, tc := range []struct {
 		url, peer, forwarded string
 		protected            bool
@@ -182,13 +188,15 @@ func TestProtectedAuthRequest(t *testing.T) {
 		{"http://example.test", "127.0.0.1:1234", "", false},
 		{"http://example.test", "127.0.0.1:1234", "https", true},
 		{"http://example.test", "192.0.2.1:1234", "https", false},
+		{"http://example.test", "192.0.2.42:1234", "https", true},
+		{"http://example.test", "192.0.2.42:1234", "", false},
 		{"https://example.test", "192.0.2.1:1234", "", true},
 	} {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, tc.url, nil)
 			req.RemoteAddr = tc.peer
 			req.Header.Set("X-Forwarded-Proto", tc.forwarded)
-			if got := protectedAuthRequest(req); got != tc.protected {
+			if got := s.protectedAuthRequest(req); got != tc.protected {
 				t.Fatalf("protectedAuthRequest = %v, want %v", got, tc.protected)
 			}
 		})

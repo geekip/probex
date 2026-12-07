@@ -39,7 +39,7 @@ func classifyError(err error) *rpcError {
 		return operationError(404, "not_found", "not found")
 	case errors.Is(err, errNameExists):
 		return operationError(409, "name_exists", err.Error())
-	case errors.Is(err, errAdmission), errors.Is(err, errEnrollment):
+	case errors.Is(err, errAdmission):
 		return operationError(409, "admission", err.Error())
 	case errors.Is(err, errIdentity):
 		return operationError(403, "denied", err.Error())
@@ -61,12 +61,13 @@ func (req rpcRequest) decode(dst any) error {
 }
 
 func (s *Server) nodesWithStatus() ([]protocol.Node, error) {
+	// Read the reported version and connection status from the same handshake.
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	nodes, err := s.store.nodes(s.config.LocalNode)
 	if err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	for i := range nodes {
 		nodes[i].SetStatus(s.peers[nodes[i].ID] != nil)
 	}
@@ -77,13 +78,13 @@ func (s *Server) nodeWithStatus(id string) (protocol.Node, error) {
 	if !s.nodeEnabled(id) {
 		return protocol.Node{}, sql.ErrNoRows
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	n, err := s.store.node(id)
 	if err != nil {
 		return protocol.Node{}, err
 	}
-	s.mu.Lock()
 	n.SetStatus(s.peers[id] != nil)
-	s.mu.Unlock()
 	return n.Node, nil
 }
 
@@ -253,7 +254,7 @@ func (s *Server) removeNode(id string) error {
 	}
 	s.mu.Unlock()
 	if p != nil {
-		p.send(p.ctx, protocol.Message{Type: "revoked", Error: "node deleted; use --rejoin or a new join key"})
+		p.send(p.ctx, protocol.Message{Type: "revoked", Error: "node deleted; set a new node token or clear token to request admission again"})
 		p.conn.Close()
 	}
 	s.cancelEnrollmentExpiry(id)

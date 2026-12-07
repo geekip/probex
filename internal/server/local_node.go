@@ -106,11 +106,18 @@ func (s *Server) startLocalNode() error {
 	s.localCancel = cancel
 	s.localReady = make(chan struct{})
 	s.localDone = make(chan struct{})
+	local := s.settings.data.InternalAgent
+	cfg := agent.Config{
+		TerminalDisabled:    !local.EnableTerminal,
+		CommandDisabled:     !local.EnableCommand,
+		ForwardDisabled:     !local.EnableForward,
+		FileManagerDisabled: !local.EnableFileManager,
+	}
 	go func() {
 		defer close(s.localDone)
 		dial := func(setup context.Context, hello protocol.NativeHello) (net.Conn, error) {
 			client, server := net.Pipe()
-			go s.handleNative(ctx, server, true)
+			go s.handleConnection(ctx, server, localPipe)
 			interrupt := context.AfterFunc(setup, func() { client.Close() })
 			err := protocol.WriteNativeHello(client, hello)
 			if !interrupt() {
@@ -122,7 +129,7 @@ func (s *Server) startLocalNode() error {
 			}
 			return client, nil
 		}
-		if err := agent.RunLocal(ctx, node.Name, dial); err != nil {
+		if err := agent.RunLocal(ctx, node.Name, cfg, dial); err != nil {
 			log.Printf("built-in node: %v", err)
 		}
 	}()

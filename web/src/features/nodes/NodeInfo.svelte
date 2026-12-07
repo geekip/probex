@@ -308,6 +308,7 @@
       </div>
       {@render field('nodeID', node.id)}
       {@render field('name', node.name)}
+      {@render field('agentVersion', info.agent_version || '—')}
       {@render field(
         'joinMode',
         t(
@@ -319,8 +320,11 @@
         ),
       )}
       {@render field('createdAt', date(node.created_at))}
-      {@render field('joinedAt', date(node.joined_at || ''))}
-      {@render field('expires', date(node.key_expires_at || ''))}
+      {#if node.status === 'online' || node.status === 'offline'}
+        {@render field('joinedAt', date(node.joined_at || ''))}
+      {:else if node.status === 'pending' || node.status === 'expired'}
+        {@render field('tokenExpires', date(node.key_expires_at || ''))}
+      {/if}
     </dl>
   </section>
   {#if hasDeviceInfo}

@@ -1,104 +1,114 @@
 package server_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
-	"probex/internal/agent"
-	"probex/internal/protocol"
-	"probex/internal/server"
+	"strings"
 	"testing"
 	"time"
+
+	"probex/internal/agent"
+	"probex/internal/protocol"
 )
 
-func TestEnrollmentTLSAndSavedIdentity(t *testing.T) {
+func TestAdminIssuedTokenAndSavedIdentity(t *testing.T) {
 	f := newFixture(t, false)
-	f.http.Close()
-	f.app.Close()
-	config, caFile := testTLS(t)
-	caBytes, err := os.ReadFile(caFile)
-	if err != nil {
-		t.Fatal(err)
+	var issued struct {
+		Node  protocol.Node
+		Token string
 	}
-	ca := string(caBytes)
-	app, err := server.New(f.store, server.Config{Password: f.admin, Port: 17892, CA: ca})
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.app = app
-	f.http = startEndpoint(t, app, "127.0.0.1:0", nil)
-	tlsServer := startEndpoint(t, app, "127.0.0.1:0", config)
-	t.Cleanup(tlsServer.Close)
-	var created struct {
-		Node protocol.Node `json:"node"`
-		Key  string        `json:"key"`
-	}
-	f.rpc("nodes.add", "", "", map[string]string{"name": "joined-node"}, 200, &created)
-	join, err := protocol.DecodeEnrollment(created.Key)
-	if err != nil || join.Name != "joined-node" || join.CA != ca || join.Port != 17892 {
-		t.Fatal("bad join metadata", err)
+	f.rpc("nodes.add", "", "", map[string]string{"name": "joined-node"}, 200, &issued)
+	raw, err := hex.DecodeString(issued.Token)
+	if err != nil || len(raw) != 32 {
+		t.Fatal("expected a 64-digit hex node token")
 	}
 	f.rpc("nodes.add", "", "", map[string]string{"name": "joined-node"}, 409, nil)
-	// The shared registration entry is closed even when an otherwise valid node identity is provided.
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	err = agent.Run(ctx, agent.Config{Server: f.http.NativeURL, Name: "legacy", State: filepath.Join(t.TempDir(), "legacy.json")})
+	oldToken := issued.Token
+	f.rpc("nodes.enroll", issued.Node.ID, "", nil, 200, &issued)
+	if raw, err := hex.DecodeString(issued.Token); err != nil || len(raw) != 32 || oldToken == issued.Token {
+		t.Fatal("reissue did not generate a new node token")
+	}
+
+	tlsConfig, _ := testTLS(t)
+	tlsServer := startEndpoint(t, f.app, "127.0.0.1:0", tlsConfig)
+	defer tlsServer.Close()
+	strict := filepath.Join(t.TempDir(), "agent.json")
+	if err := os.WriteFile(strict, []byte(fmt.Sprintf(`{"server":%q,"token":%q,"verify_tls":true}`, tlsServer.AgentURL, issued.Token)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	err = agent.Run(ctx, agent.Config{ConfigPath: strict})
 	cancel()
-	if err == nil {
-		t.Fatal("shared registration remained enabled")
+	if err == nil || !strings.Contains(err.Error(), "certificate") {
+		t.Fatalf("untrusted endpoint: %v", err)
 	}
-	start := func(key string) {
-		ctx, cancel := context.WithCancel(context.Background())
-		f.cancel = cancel
-		f.done = make(chan error, 1)
-		go func() {
-			f.done <- agent.Run(ctx, agent.Config{Server: tlsServer.NativeURL, JoinKey: key, State: f.state})
-		}()
+
+	original, err := json.Marshal(map[string]string{"server": f.http.AgentURL, "token": issued.Token})
+	if err != nil {
+		t.Fatal(err)
 	}
-	start(created.Key)
+	if err := os.WriteFile(f.state, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.join = issued.Token
+	f.startAgent()
 	node := f.node()
-	if node.Admission != "approved" || node.ID != created.Node.ID {
-		t.Fatal("wrong joined identity")
+	if node.Admission != "approved" || node.ID != issued.Node.ID || node.Name != issued.Node.Name || node.JoinedAt == nil || node.KeyExpiresAt != nil {
+		t.Fatal("wrong node or admission timestamps")
 	}
+	f.rpc("nodes.enroll", node.ID, "", nil, 409, nil)
 	f.stopAgent()
 	f.waitOffline(node.ID)
+	f.startAgent()
+	if again := f.node(); again.ID != node.ID || again.JoinedAt == nil || !again.JoinedAt.Equal(*node.JoinedAt) {
+		t.Fatal("restart changed node identity or join time")
+	}
 	data, err := os.ReadFile(f.state)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || !bytes.Equal(data, original) {
+		t.Fatal("Agent rewrote the configured long-term token or the config file", err)
 	}
-	if info, err := os.Stat(f.state); err != nil || info.Mode().Perm() != 0600 {
-		t.Fatal("identity permissions", err)
+}
+
+func TestOnlyAgentControlActivatesAdminToken(t *testing.T) {
+	f := newFixture(t, true)
+	var issued struct {
+		Node  protocol.Node
+		Token string
 	}
-	// Model a lost welcome: the server has bound the key, but the client has no saved acknowledgement.
-	var saved map[string]any
-	if err := json.Unmarshal(data, &saved); err != nil {
-		t.Fatal(err)
+	f.rpc("nodes.add", "", "", map[string]string{"name": "pending"}, 200, &issued)
+	info := &protocol.Info{}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	for _, h := range []protocol.NativeHello{
+		{Purpose: "register", RegistrationID: protocol.RandomID(), Token: issued.Token, Info: info},
+		{Purpose: "agent.update", NodeID: issued.Node.ID, Token: issued.Token, Info: info},
+		{Purpose: "data", NodeID: issued.Node.ID, Token: issued.Token, StreamPurpose: "tcp", StreamID: "absent", Ticket: "absent"},
+	} {
+		c, err := f.http.dialAgent(ctx, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var reply protocol.Message
+		err = protocol.NewNativeSession(c).ReadJSON(ctx, &reply)
+		c.Close()
+		if err != nil || reply.Type != "error" {
+			t.Fatalf("%s accepted a pending node token: %v", h.Purpose, err)
+		}
+		var n protocol.Node
+		f.rpc("nodes.get", issued.Node.ID, "", nil, 200, &n)
+		if n.Admission != "invited" || n.JoinedAt != nil || n.KeyExpiresAt == nil {
+			t.Fatalf("%s changed the pending node", h.Purpose)
+		}
 	}
-	saved["enrolled"] = false
-	withoutAck, err := json.Marshal(saved)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(f.state, withoutAck, 0600); err != nil {
-		t.Fatal(err)
-	}
-	start("") // Name and trust material must come from the saved profile, with no join key or --ca.
-	if f.node().ID != node.ID {
-		t.Fatal("identity changed after restart")
-	}
-	result := f.wait(f.command(node.ID, "printf JOINED; exit 7", 5))
-	if result.ExitCode == nil || *result.ExitCode != 7 {
-		t.Fatal("joined node could not execute")
-	}
-	f.rpc("nodes.enroll", node.ID, "", map[string]string{}, 409, nil)
-	f.stopAgent()
-	ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
-	err = agent.Run(ctx, agent.Config{Server: tlsServer.NativeURL, JoinKey: created.Key, State: filepath.Join(t.TempDir(), "stolen.json")})
-	cancel()
-	if err == nil {
-		t.Fatal("consumed join key bound a second identity")
-	}
-	if len(data) == 0 {
-		t.Fatal("identity was not saved")
+	f.join = issued.Token
+	writeAgentConfig(t, f.state, f.http.AgentURL, f.join)
+	f.startAgent()
+	if n := f.node(); n.ID != issued.Node.ID {
+		t.Fatal("control did not activate the original node")
 	}
 }

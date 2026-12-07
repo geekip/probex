@@ -3,7 +3,6 @@ package server_test
 import (
 	"bytes"
 	"fmt"
-	"io"
 	"net"
 	"net/http/httptest"
 	"path/filepath"
@@ -146,6 +145,7 @@ func TestUDPForwardSourcesEmptyLargeBurstAndReconnection(t *testing.T) {
 	}
 	// Service restart keeps both protocol configurations and restores the UDP listener.
 	f.stopAgent()
+	serverAddress := f.http.Listener.Addr().String()
 	f.app.Close()
 	f.http.Close()
 	if err := f.store.Close(); err != nil {
@@ -159,7 +159,7 @@ func TestUDPForwardSourcesEmptyLargeBurstAndReconnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.http = startEndpoint(t, f.app, "127.0.0.1:0", nil)
+	f.http = startEndpoint(t, f.app, serverAddress, nil)
 	f.startAgent()
 	f.node()
 	if got, err := udpExchange(b, []byte("after-restart")); err != nil || string(got) != "after-restart" {
@@ -220,10 +220,7 @@ func TestUDPForwardCLIAndPortConflict(t *testing.T) {
 func TestUDPDataChannelFailureDoesNotDropControl(t *testing.T) {
 	f := newFixture(t, false)
 	opened := make(chan net.Conn, 2)
-	f.interceptData(func(conn net.Conn) io.Reader {
-		opened <- conn
-		return conn
-	})
+	f.interceptData(func(conn net.Conn) { opened <- conn })
 	f.startAgent()
 	node := f.node()
 	target := udpEcho(t)

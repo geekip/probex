@@ -36,8 +36,14 @@ func TestBuiltInNodeWorkspace(t *testing.T) {
 	var nodes []protocol.Node
 	f.rpc("nodes.list", "", "", nil, 200, &nodes)
 	if len(nodes) != 2 || nodes[0].ID != protocol.LocalNodeID || nodes[0].Name != "Probexd-Local" ||
-		nodes[0].JoinMode != "local" || !nodes[0].Online || nodes[0].Info.OS == "" || nodes[0].LastSeen.IsZero() || nodes[1].Name != "AAA" {
+		nodes[0].JoinMode != "local" || !nodes[0].Online || nodes[0].Info.OS == "" || nodes[0].LastSeen.IsZero() ||
+		nodes[0].Info.AgentVersion != protocol.Version || nodes[0].Info.UpdateTarget != "" ||
+		nodes[1].Name != "AAA" || nodes[1].Info.AgentVersion != "" {
 		t.Fatal(nodes)
+	}
+	full := protocol.AgentCapabilities{Terminal: true, Command: true, FileManager: true, Forward: true}
+	if caps := nodes[0].Info.Capabilities; caps == nil || *caps != full {
+		t.Fatalf("built-in node capabilities: %+v", caps)
 	}
 	for path, status := range map[string]int{"/agent": 404, "/agent/data": 404, "/registration": 404, "/api/nodes/0": 404} {
 		req, err := http.NewRequest("GET", f.http.URL+path, nil)

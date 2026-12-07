@@ -1,56 +1,49 @@
 package agent
 
 import (
-	"encoding/json"
 	"os"
-	"path/filepath"
 	"testing"
-	"time"
+
+	"probex/internal/protocol"
 )
 
-func TestServerAssignedIdentityAndInvitationReplacement(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "identity.json")
-	request, err := loadIdentity(path, "", "node", "", "", false)
-	if err != nil || request.ID != "" || request.Mode != "request" {
-		t.Fatal(request, err)
-	}
-	repeated, err := loadIdentity(path, "", "node", "", "", false)
-	if err != nil || repeated.Key != request.Key {
-		t.Fatal("lost first response changed request credentials", err)
-	}
-	request.ID = "1"
-	data, err := json.Marshal(request)
+func TestApprovalPreservesConcurrentSettingsAndCredentialChanges(t *testing.T) {
+	path := putAgentConfig(t, `{"server":"ws://node:123","ca_file":"pki/root.pem","enable_terminal":false,"enable_command":false}`)
+	request, err := (Config{ConfigPath: path}).prepare()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = os.WriteFile(path, data, 0600); err != nil {
+	edited := `{"server":"ws://node:123","ca_file":"pki/root.pem","enable_terminal":false,"enable_command":false,"enable_file_manager":false,"enable_forward":false,"verify_tls":false}`
+	if err := os.WriteFile(path, []byte(edited), 0600); err != nil {
 		t.Fatal(err)
 	}
-	pending, err := loadIdentity(path, "", "node", "", "", false)
-	if err != nil || pending.ID != "1" || pending.Key != request.Key {
-		t.Fatal("pending request identity not retained", err)
-	}
-	joined, err := loadIdentity(path, "1", "node", "", "invitation-a", false)
-	if err != nil || joined.Key == request.Key || joined.Mode != "key" || joined.ID != "1" {
-		t.Fatal("invitation did not replace request", err)
-	}
-	stamp := time.Unix(1000000000, 0)
-	if err := os.Chtimes(path, stamp, stamp); err != nil {
+	approved := protocol.RandomID()
+	if err := request.saveToken(approved); err != nil {
 		t.Fatal(err)
 	}
-	saved, err := loadIdentity(path, "1", "node", "", "invitation-a", false)
-	if err != nil || saved.Key != joined.Key {
-		t.Fatal("same invitation changed saved credentials", err)
+	firstSave, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if info, err := os.Stat(path); err != nil || !info.ModTime().Equal(stamp) {
-		t.Fatalf("unchanged identity was rewritten: %v (%v)", info, err)
+	if err := request.saveToken(approved); err != nil {
+		t.Fatal("duplicate reply", err)
 	}
-	replacement, err := loadIdentity(path, "1", "node", "", "invitation-b", false)
-	if err != nil || replacement.Key == saved.Key || replacement.Enrolled {
-		t.Fatal("new invitation with same ID did not replace credentials", err)
+	assertUnchangedConfig(t, path, string(firstSave))
+	saved, err := (Config{ConfigPath: path}).prepare()
+	if err != nil || approved != saved.Token || saved.registrationID != "" || !saved.TerminalDisabled || !saved.CommandDisabled || !saved.FileManagerDisabled || !saved.ForwardDisabled || !saved.skipTLSVerify {
+		t.Fatal("settings lost", err)
 	}
-	rejoin, err := loadIdentity(path, "", "node", "", "", true)
-	if err != nil || rejoin.ID != "" || rejoin.Mode != "request" || rejoin.Key == replacement.Key {
-		t.Fatal("explicit rejoin did not create a fresh request", err)
+	cfg, _, err := readConfig(path)
+	if err != nil || cfg.CAFile != "pki/root.pem" {
+		t.Fatal("CA file lost after token write", err)
 	}
+
+	replacement := `{ "server": "ws://node:123", "token": "` + protocol.RandomID() + `" }`
+	if err := os.WriteFile(path, []byte(replacement), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := request.saveToken(approved); err == nil {
+		t.Fatal("stale acknowledgement overwrote operator's new token")
+	}
+	assertUnchangedConfig(t, path, replacement)
 }

@@ -51,7 +51,7 @@
         onCloseAutoFocus={(event) => {
           if (searchRequested) {
             event.preventDefault();
-            actions.searchEditor?.();
+            actions.search_editor?.();
             searchRequested = false;
           }
         }}
@@ -65,17 +65,17 @@
         </DropdownMenu.Item>
         <DropdownMenu.Item
           class="menu-item"
-          disabled={!actions.saveAs}
-          onSelect={() => actions.saveAs?.()}
+          disabled={!actions.save_as}
+          onSelect={() => actions.save_as?.()}
         >
-          {t('saveAs')}<ShortcutHint command="saveAs" />
+          {t('saveAs')}<ShortcutHint command="save_as" />
         </DropdownMenu.Item>
         <DropdownMenu.Item
           class="menu-item"
-          disabled={!actions.searchEditor}
+          disabled={!actions.search_editor}
           onSelect={() => (searchRequested = true)}
         >
-          {t('search')}<ShortcutHint command="searchEditor" />
+          {t('search')}<ShortcutHint command="search_editor" />
         </DropdownMenu.Item>
         <DropdownMenu.Item
           class="menu-item"

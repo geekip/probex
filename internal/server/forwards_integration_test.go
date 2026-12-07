@@ -104,7 +104,8 @@ func TestForwardHTTPPersistenceConflictRenameDelete(t *testing.T) {
 	if len(list) != 1 || list[0].NodeName != "renamed" || list[0].NodeID != n.ID {
 		t.Fatal(list)
 	}
-	// Restart both the service and Agent using the same database and identity.
+	// Restart both programs on the configured address with the same database and identity.
+	address := f.http.Listener.Addr().String()
 	f.stopAgent()
 	f.app.Close()
 	f.http.Close()
@@ -119,7 +120,7 @@ func TestForwardHTTPPersistenceConflictRenameDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.http = startEndpoint(t, f.app, "127.0.0.1:0", nil)
+	f.http = startEndpoint(t, f.app, address, nil)
 	f.rpc("forwards.list", "", "", nil, 200, &list)
 	if len(list) != 1 || list[0].ID != mapping.ID || list[0].Status != "node_offline" {
 		t.Fatal(list)
@@ -195,17 +196,15 @@ func TestForwardCLIBatchMultiNodeAndPrevalidation(t *testing.T) {
 	f.startAgent()
 	first := f.node()
 	var joined struct {
-		Key string `json:"key"`
+		Node  protocol.Node `json:"node"`
+		Token string        `json:"token"`
 	}
 	f.rpc("nodes.add", "", "", map[string]string{"name": "second"}, 200, &joined)
-	join, err := protocol.DecodeEnrollment(joined.Key)
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
+	cfg := writeAgentConfig(t, filepath.Join(t.TempDir(), "second.json"), f.http.AgentURL, joined.Token)
 	go func() {
-		done <- agent.Run(ctx, agent.Config{Server: f.http.NativeURL, JoinKey: joined.Key, State: filepath.Join(t.TempDir(), "second.json")})
+		done <- agent.Run(ctx, cfg)
 	}()
 	defer func() {
 		cancel()
@@ -219,7 +218,7 @@ func TestForwardCLIBatchMultiNodeAndPrevalidation(t *testing.T) {
 		f.rpc("nodes.list", "", "", nil, 200, &nodes)
 		online := false
 		for _, n := range nodes {
-			if n.ID == join.NodeID && n.Online {
+			if n.ID == joined.Node.ID && n.Online {
 				online = true
 			}
 		}
@@ -246,7 +245,7 @@ func TestForwardCLIBatchMultiNodeAndPrevalidation(t *testing.T) {
 	if len(list) != 0 {
 		t.Fatal("invalid batch partially applied")
 	}
-	output, err := runForwardCLI(t, append(flags, a, first.Name+":"+port, b, join.NodeID+":"+targetAddr)...)
+	output, err := runForwardCLI(t, append(flags, a, first.Name+":"+port, b, joined.Node.ID+":"+targetAddr)...)
 	if err != nil || !strings.Contains(output, "ready") {
 		t.Fatal(output, err)
 	}

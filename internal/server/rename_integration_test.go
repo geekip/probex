@@ -52,8 +52,8 @@ func TestRenamePreservesIdentityAndEnrollment(t *testing.T) {
 
 	f.stopAgent()
 	var created struct {
-		Node protocol.Node `json:"node"`
-		Key  string        `json:"key"`
+		Node  protocol.Node `json:"node"`
+		Token string        `json:"token"`
 	}
 	f.rpc("nodes.add", "", "", map[string]string{"name": "pending-before"}, 200, &created)
 	f.rpc("nodes.rename", created.Node.ID, "", map[string]string{"name": renamed.Name}, 409, nil)
@@ -65,9 +65,9 @@ func TestRenamePreservesIdentityAndEnrollment(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	f.cancel = cancel
 	f.done = make(chan error, 1)
-	state := filepath.Join(t.TempDir(), "renamed.json")
+	cfg := writeAgentConfig(t, filepath.Join(t.TempDir(), "renamed.json"), f.http.AgentURL, created.Token)
 	go func() {
-		f.done <- agent.Run(ctx, agent.Config{Server: f.http.NativeURL, JoinKey: created.Key, State: state})
+		f.done <- agent.Run(ctx, cfg)
 	}()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
@@ -77,7 +77,7 @@ func TestRenamePreservesIdentityAndEnrollment(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("old join key failed after rename", renamed)
+			t.Fatal("invitation token failed after rename", renamed)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}

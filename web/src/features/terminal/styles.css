@@ -8,13 +8,11 @@
   height: 38px;
   min-height: 38px;
   flex-shrink: 0;
-}
-.terminal-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 4px;
-  padding: 5px 8px;
+  padding: 0 8px;
   background: var(--terminal);
   border-bottom: 1px solid var(--border);
 }
@@ -131,7 +129,8 @@
   gap: 6px;
   padding-left: 10px;
   padding-right: 8px;
-  overflow-x: auto;
+  overflow: auto hidden;
+  overscroll-behavior-y: contain;
   scrollbar-width: none;
 }
 .split-pane .toolbar-actions {

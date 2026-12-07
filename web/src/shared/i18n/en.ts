@@ -68,6 +68,7 @@ export default {
   forwardListening: 'Listening',
   forwardStopped: 'Stopped',
   forwardTargetError: 'Target error',
+  forwardDisabled: 'Port forwarding disabled',
   forwardNodeOffline: 'Node offline',
   forwardPortUnavailable: 'Port unavailable',
   noForwards: 'No port mappings for this node',
@@ -135,6 +136,12 @@ export default {
   fileMode: 'Permissions',
   fileOwner: 'User / Group',
   transferStatus: 'Status',
+  transferType: 'Transfer type',
+  transferSource: 'Source',
+  transferDestination: 'Destination',
+  transferLocal: 'Local',
+  transferLocalDownload: 'Local (browser save location)',
+  transferBrowserDownload: 'Browser download',
   transferring: 'In progress',
   transferQueued: 'Queued',
   transferPaused: 'Paused',
@@ -158,7 +165,12 @@ export default {
   removeAllTransfers: 'Remove all',
   removeAllTransfersWarning:
     'Removing all tasks will stop transfers in progress.',
-  fileSessionError: 'Cannot connect the file session',
+  managementConnecting: 'Signed in. Connecting to the management session…',
+  managementReconnecting:
+    'Signed in. The management connection closed before the session was ready. Reconnecting…',
+  sessionCheckFailed: 'Could not check your sign-in status.',
+  managementConnectionError:
+    'Cannot connect to the management session. Check the WebSocket connection to /ws/manage.',
   fileSessionEnded: 'File session ended; start again to transfer',
   notDirectory: 'Not a directory',
   uploadConflicts: 'Upload destination already exists',
@@ -246,7 +258,7 @@ export default {
   confirmDeleteFiles:
     'Delete the selected items? Folders and their contents will be removed recursively.',
   directoryDownloadHint:
-    'Browser downloads support regular files only. Download a directory with probexd cp -r.',
+    'Browser downloads support regular files only. Download a directory with probex-server cp -r.',
   invalidFileName: 'Enter a file name without path separators, . or ..',
 
   menu: 'Workspace menu',
@@ -263,8 +275,6 @@ export default {
   securityTwoFactor: 'Two-step verification (2FA)',
   securityTransportRequired:
     'Use HTTPS or a localhost address to change security settings.',
-  securityExternalPassword:
-    'This instance uses --password. Change the startup argument or remove it to use the password in the configuration file.',
   securityBind: 'Set up two-step verification',
   securityBindDescription:
     'Scan the QR code or enter the setup key in your authenticator. Confirm with your current password and the six-digit code.',
@@ -288,6 +298,8 @@ export default {
   securityVerify: 'Verify',
   settingsDescription: 'Browser preferences and server settings.',
   settingsEditor: 'Editor',
+  settingsPage: 'Page',
+  settingsPageTitle: 'Page title',
   settingsFiles: 'Files',
   settingsTransfer: 'File transfers',
   settingsServer: 'Server',
@@ -362,18 +374,19 @@ export default {
   approve: 'Allow joining',
   reject: 'Reject joining',
   rejected: 'Joining rejected',
-  expired: 'Join key expired',
+  expired: 'Token expired',
   confirmApprove:
     'Allow this device to join? It will be permitted to connect and receive commands.',
   confirmReject:
     'Reject this registration? Its identity will remain blocked and the node name will be released.',
   admissionError: 'This action is unavailable in the current admission state.',
   joinMode: 'Joining method',
-  keyMode: 'Invitation key',
+  keyMode: 'Node token',
   localMode: 'Built-in node',
   requestMode: 'Client request',
   createdAt: 'Created',
   joinedAt: 'Joined',
+  tokenExpires: 'Token expires',
   nodeID: 'Node ID',
   online: 'Online',
   offline: 'Offline',
@@ -392,9 +405,11 @@ export default {
     'Change the server display name. Client credentials and command history stay attached to this node.',
   terminal: 'Open terminal',
   nodeOffline: 'Node is offline',
+  nodeNotFound: 'Node not found.',
   noNodes: 'No nodes yet',
   noNodesHint: 'Connect a probex client to see your devices here.',
   nodeInfo: 'Node information',
+  agentVersion: 'Agent version',
   device: 'Device information',
   execute: 'Run command',
   command: 'Command',
@@ -442,6 +457,7 @@ export default {
   terminalInputBusy:
     'The terminal input queue is full. Wait for the current input to send.',
   terminalEnded: 'Session ended',
+  terminalReconnectLine: '{reason}, press any key to reconnect',
   reconnect: 'Reconnect',
   busy: 'This node already has a running command.',
   terminalSearch: 'Search terminal',
@@ -458,12 +474,20 @@ export default {
   splitTerminal: 'Split',
   splitHorizontal: 'Horizontal',
   splitVertical: 'Vertical',
+  terminalDisabled: 'Terminal disabled',
+  fileManagerDisabled: 'File manager disabled',
   terminalConnection: 'Terminal',
   disconnectTerminal: 'Exit terminal',
   closePane: 'Close pane',
   confirmClosePane: 'Close this pane? Its shell and running programs will end.',
   resizePane: 'Resize terminal panes',
   copySelection: 'Copy',
+  crossNodeFilesOnly: 'Select regular files or folders to copy between nodes.',
+  pasteLocalFiles: 'Paste from computer…',
+  localPasteHint:
+    'Press {shortcut} to paste files or folders from your computer into this folder.',
+  localPasteUnavailable:
+    'The browser could not read this item. Drag it into the file list or use Upload folder.',
   paste: 'Paste',
   clipboardError: 'Copy failed',
   pasteKeyboardHint:
@@ -490,19 +514,17 @@ export default {
   addNode: 'Add node',
   pending: 'Awaiting join',
   create: 'Create node',
-  joinKey: 'Join key',
-  joinHint: 'Create a named node and copy its single-use join key.',
-  joinOnce:
-    'Shown once. The key binds one device and expires at the time below.',
-  expires: 'Expires',
-  server: 'Client server address',
-  copyCommand: 'Copy command',
+  joinToken: 'Node token',
+  joinHint: 'Create a named node and copy its long-term token.',
+  joinTokenHint:
+    'Set token in the Agent configuration and connect before the deadline. The Agent uses the same token for future connections.',
+  firstConnectionBy: 'First connection deadline',
+  copyToken: 'Copy token',
   copied: 'Copied',
-  copyFailed: 'Copy failed. Copy the join key manually or use an HTTPS page.',
-  regenerate: 'Generate a new join key',
-  regenerateHint: 'Generating a new key invalidates the previous unused key.',
-  invalidServer:
-    'Enter an address in the form tcp://HOST:PORT or tls://HOST:PORT.',
+  copyFailed: 'Copy failed. Copy the token manually or use an HTTPS page.',
+  regenerate: 'Generate a new node token',
+  regenerateHint:
+    'Generating a new token invalidates the previous unused token.',
   delete: 'Remove node',
   confirmDelete:
     'Remove this node? All its data and command history will be permanently deleted. Active tasks and connections will end.',

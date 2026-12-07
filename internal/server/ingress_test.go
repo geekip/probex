@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"strings"
 	"testing"
@@ -19,19 +21,24 @@ import (
 	"probex/internal/protocol"
 )
 
+func TestLoopbackProxyListenerScope(t *testing.T) {
+	for _, ip := range []string{"127.0.0.1", "::1", "0.0.0.0", "::", "192.0.2.1"} {
+		addr := &net.TCPAddr{IP: net.ParseIP(ip)}
+		ctx := withLocalProxyAddresses(t.Context(), addr)
+		_, enabled := ctx.Value(localProxyAddressesKey{}).(map[netip.Addr]struct{})
+		if enabled != addr.IP.IsLoopback() {
+			t.Errorf("local proxy detection for listener %s: %t", ip, enabled)
+		}
+	}
+}
+
 func TestIngressSharedPort(t *testing.T) {
-	chain, key, ca, err := generateTLS("127.0.0.1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	pair, err := tls.X509KeyPair(chain, key)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ts := httptest.NewTLSServer(nil)
+	ts.Close()
+	pair := ts.TLS.Certificates[0]
 	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(ca) {
-		t.Fatal("invalid test CA")
-	}
+	roots.AddCert(ts.Certificate())
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ts.Certificate().Raw})
 	for _, scheme := range []string{"http", "https"} {
 		t.Run(scheme, func(t *testing.T) {
 			var tlsConfig *tls.Config

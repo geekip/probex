@@ -73,7 +73,7 @@ export function terminal(
         write(
           windows
             ? ` Directory of ${cwd}\r\n\r\n11/20/2026  10:32 AM    <DIR>          logs\r\n11/20/2026  10:32 AM           1280  config.json\r\n11/20/2026  10:32 AM            512  README.txt\r\n`
-            : '\x1b[34mconfig/  logs/  scripts/\x1b[0m  README.md  probex-state.json\r\n',
+            : '\x1b[34mconfig/  logs/  scripts/\x1b[0m  README.md  config.json\r\n',
         );
         break;
       case 'whoami':

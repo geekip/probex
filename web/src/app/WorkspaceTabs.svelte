@@ -6,18 +6,22 @@
   import TabContextMenu from '@/shared/components/TabContextMenu.svelte';
   import TabOverflowMenu from '@/shared/components/TabOverflowMenu.svelte';
   import NodeIcon from '@/features/nodes/NodeIcon.svelte';
-  import type { Node } from '@/features/nodes/types';
+  import { allows, type Node } from '@/features/nodes/types';
   import { t } from '@/shared/settings.svelte';
   let {
     tabs = $bindable(),
     nodes,
-    active = $bindable(),
+    active,
+    disconnected,
+    onselect,
     onclose,
     onreload,
   }: {
     tabs: { id: string; name: string }[];
     nodes: Node[];
     active: string;
+    disconnected: (id: string) => boolean;
+    onselect: (id: string) => void;
     onclose: (ids: string[]) => void;
     onreload: (id: string) => void;
   } = $props();
@@ -25,7 +29,7 @@
   const tabButtons = new Map<string, HTMLButtonElement>();
   const ids = $derived(tabs.map((tab) => tab.id));
   function pick(id: string) {
-    active = id;
+    onselect(id);
     tabButtons.get(id)?.focus();
   }
   function tabKeys(event: KeyboardEvent, id: string) {
@@ -72,22 +76,26 @@
   aria-label={t('terminalHint')}
 >
   {#each tabs as tab (tab.id)}
+    {@const node = nodes.find((node) => node.id === tab.id)}
     <TabContextMenu
       id={tab.id}
       {ids}
       active={active === tab.id}
       reloadLabel="reconnect"
+      canReload={!!node && allows(node, 'terminal')}
       {onreload}
       {onclose}
     >
       <button
         class="terminal-tab tab-title"
+        class:terminal-disconnected={node &&
+          (!node.online || disconnected(tab.id))}
         role="tab"
         id={`tab-${tab.id}`}
         aria-selected={active === tab.id}
         aria-controls={`panel-${tab.id}`}
         tabindex={active === tab.id ? 0 : -1}
-        onclick={() => (active = tab.id)}
+        onclick={() => onselect(tab.id)}
         onkeydown={(event) => tabKeys(event, tab.id)}
         bind:this={
           () => tabButtons.get(tab.id),
@@ -97,7 +105,7 @@
           }
         }
       >
-        <NodeIcon os={nodes.find((node) => node.id === tab.id)?.info.os} />
+        <NodeIcon os={node?.info.os} />
         <span>{tab.name}</span>
       </button>
       <button

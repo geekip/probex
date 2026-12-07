@@ -40,8 +40,9 @@ func TestAdmissionNameReuseAndConcurrency(t *testing.T) {
 	if err != nil || same.Admission != "rejected" {
 		t.Fatal("rejection bypassed", same, err)
 	}
+	join, replacement := protocol.RandomID(), protocol.RandomID()
 	invitation := nodeRow{Node: protocol.Node{Name: "shared-name", CreatedAt: time.Now().UTC()}}
-	if err = s.saveEnrollment(&invitation, hash("join"), time.Now().Add(-time.Second), true); err != nil {
+	if err = s.saveEnrollment(&invitation, hash(join), time.Now().Add(-time.Second), true); err != nil {
 		t.Fatal(err)
 	}
 	expired, err := s.node(invitation.ID)
@@ -52,19 +53,21 @@ func TestAdmissionNameReuseAndConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatal("expired name not released", err)
 	}
-	if err = s.saveEnrollment(&invitation, hash("replacement"), time.Now().Add(time.Hour), false); !errors.Is(err, errNameExists) {
+	if err = s.saveEnrollment(&invitation, hash(replacement), time.Now().Add(time.Hour), false); !errors.Is(err, errNameExists) {
 		t.Fatal("expired row stole name", err)
 	}
 	if err = s.deleteNode(active.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.saveEnrollment(&invitation, hash("replacement"), time.Now().Add(time.Hour), false); err != nil {
+	if err = s.saveEnrollment(&invitation, hash(replacement), time.Now().Add(time.Hour), false); err != nil {
 		t.Fatal("deleted name not released", err)
 	}
-	if err = s.activateNode(invitation.ID, hash("device"), hash("join")); !errors.Is(err, errEnrollment) {
+	hello := protocol.NativeHello{Purpose: "agent", Info: &protocol.Info{}, Token: join}
+	if _, err = s.authenticateToken(hello); err == nil {
 		t.Fatal("old key resurrected", err)
 	}
-	if err = s.activateNode(invitation.ID, hash("device"), hash("replacement")); err != nil {
+	hello.Token = replacement
+	if _, err = s.authenticateToken(hello); err != nil {
 		t.Fatal(err)
 	}
 	approved, err := s.node(invitation.ID)
@@ -143,7 +146,7 @@ func TestOldDatabaseExplicitlyRejectedAndRetained(t *testing.T) {
 	if s, err := OpenStore(path); err == nil {
 		s.Close()
 		t.Fatal("old database silently accepted")
-	} else if !strings.Contains(err.Error(), "new --db") {
+	} else if !strings.Contains(err.Error(), "new db_file") {
 		t.Fatal(err)
 	}
 	db, err = sql.Open("sqlite", path)

@@ -64,7 +64,7 @@
 }
 .transfer-filter {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   min-width: 0;
   padding: 3px;
   border-radius: 8px;
@@ -143,6 +143,36 @@
 }
 .transfer-name {
   display: block;
+  max-width: 100%;
+  text-align: start;
+}
+.transfer-name:focus-visible {
+  outline: 1px solid var(--focus-border);
+}
+.transfer-tooltip {
+  z-index: 90;
+  max-width: min(32rem, calc(100vw - 16px));
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  background: var(--surface);
+  box-shadow: 0 4px 14px #0002;
+  font-size: 12px;
+}
+.transfer-tooltip dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 3px 6px;
+  margin: 0;
+}
+.transfer-tooltip dt {
+  color: var(--muted);
+}
+.transfer-tooltip dd {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .transfer-name,
 .transfer-node {

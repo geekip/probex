@@ -26,16 +26,17 @@ var ErrNativeALPN = errors.New("server did not negotiate native protocol probex/
 // NativeHello is the first frame on all native connections. The server
 // authenticates the credentials for the specified purpose before dispatch.
 type NativeHello struct {
-	Version         int    `json:"version"`
-	Purpose         string `json:"purpose"`
-	NodeID          string `json:"node_id,omitempty"`
-	Key             string `json:"key,omitempty"`
-	EnrollmentToken string `json:"enrollment_token,omitempty"`
-	Name            string `json:"name,omitempty"`
-	Info            *Info  `json:"info,omitempty"`
-	StreamID        string `json:"stream_id,omitempty"`
-	StreamPurpose   string `json:"stream_purpose,omitempty"`
-	Ticket          string `json:"ticket,omitempty"`
+	Token          string `json:"token,omitempty"`
+	RegistrationID string `json:"registration_id,omitempty"`
+	Version        int    `json:"version"`
+	Purpose        string `json:"purpose"`
+	NodeID         string `json:"node_id,omitempty"`
+	Key            string `json:"key,omitempty"`
+	Name           string `json:"name,omitempty"`
+	Info           *Info  `json:"info,omitempty"`
+	StreamID       string `json:"stream_id,omitempty"`
+	StreamPurpose  string `json:"stream_purpose,omitempty"`
+	Ticket         string `json:"ticket,omitempty"`
 }
 
 func ParseNativeEndpoint(raw string) (*url.URL, error) {
@@ -102,7 +103,7 @@ func ReadNativeHello(r io.Reader) (NativeHello, error) {
 		return hello, fmt.Errorf("protocol version %d required; upgrade server and client together", NativeWireVersion)
 	}
 	switch hello.Purpose {
-	case "agent", "register", "data", "admin", "admin.file":
+	case "agent", "agent.update", "register", "data", "admin", "admin.file":
 		return hello, nil
 	default:
 		return hello, errors.New("unsupported connection purpose")
@@ -132,16 +133,6 @@ func clientTLSConfig(pem []byte) (*tls.Config, error) {
 // DialNative sends the opening frame. Callers read their purpose-specific
 // reply before treating the connection as authenticated.
 func DialNative(ctx context.Context, rawURL string, caPEM []byte, hello NativeHello) (net.Conn, error) {
-	dial, err := NewNativeDialer(rawURL, caPEM)
-	if err != nil {
-		return nil, err
-	}
-	return dial(ctx, hello)
-}
-
-// NewNativeDialer validates the configured endpoint and CA once, then reuses
-// them for control and data connections.
-func NewNativeDialer(rawURL string, caPEM []byte) (func(context.Context, NativeHello) (net.Conn, error), error) {
 	u, err := ParseNativeEndpoint(rawURL)
 	if err != nil {
 		return nil, err
@@ -150,6 +141,10 @@ func NewNativeDialer(rawURL string, caPEM []byte) (func(context.Context, NativeH
 	if err != nil {
 		return nil, err
 	}
+	return nativeDialer(u, config)(ctx, hello)
+}
+
+func nativeDialer(u *url.URL, config *tls.Config) func(context.Context, NativeHello) (net.Conn, error) {
 	config.NextProtos = []string{NativeALPN}
 	return func(ctx context.Context, hello NativeHello) (net.Conn, error) {
 		var conn net.Conn
@@ -170,17 +165,21 @@ func NewNativeDialer(rawURL string, caPEM []byte) (func(context.Context, NativeH
 				return nil, err
 			}
 		}
-		stop := context.AfterFunc(ctx, func() { conn.Close() })
-		err = WriteNativeHello(conn, hello)
-		if !stop() {
-			return nil, ctx.Err()
-		}
-		if err != nil {
-			conn.Close()
-			return nil, err
-		}
-		return conn, nil
-	}, nil
+		return sendOpeningFrame(ctx, conn, hello)
+	}
+}
+
+func sendOpeningFrame(ctx context.Context, conn net.Conn, hello NativeHello) (net.Conn, error) {
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	err := WriteNativeHello(conn, hello)
+	if !stop() {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
 }
 
 // NativeSession has one reader and supports concurrent control-frame writers.
